@@ -8,6 +8,7 @@
 
 #include "cmsis_dap.h"
 #include "board_config.h"
+#include "debug_rpc.h"
 #include "flash_algo.h"
 #include "hex_parser.h"
 #include "target_probe.h"
@@ -83,6 +84,13 @@ struct DapCmdMsg {
 constexpr int kDapCmdQueueDepth = 8;
 static QueueHandle_t g_dap_cmd_queue = nullptr;
 
+struct DebugRpcMsg {
+    uint16_t len;
+    uint8_t data[debug_rpc::kMaxPayload + 32];
+};
+constexpr int kDebugRpcQueueDepth = 8;
+static QueueHandle_t g_debug_rpc_queue = nullptr;
+
 // TCP relay state
 int g_tcp_relay_fd = -1;
 bool g_tcp_relay_connected = false;
@@ -108,6 +116,7 @@ constexpr uint8_t kWsChannelRtt = 0x02;
 constexpr uint8_t kWsChannelFlash = 0x03;
 constexpr uint8_t kWsChannelPunch = 0x04;  // NAT hole punch coordination
 constexpr uint8_t kWsChannelDapV2 = 0x05;  // [channel, seq_le32, DAP...]
+constexpr uint8_t kWsChannelDebugRpc = 0x06; // [channel, seq_le32, command, payload...]
 constexpr uint8_t kDapTransportOk = 0x00;
 constexpr uint8_t kDapTransportBusy = 0x01;
 constexpr uint8_t kDapTransportHasTiming = 0x80;
@@ -303,6 +312,45 @@ bool enqueue_dap_command(const uint8_t *payload, int payload_len, bool from_udp,
         return false;
     }
     return true;
+}
+
+bool enqueue_debug_rpc(const uint8_t *payload, int payload_len)
+{
+    auto reject = [&](uint8_t status) {
+        if (payload && payload_len >= 5 && relay_is_paired()) {
+            uint8_t response[7] = {kWsChannelDebugRpc, 0, 0, 0, 0, payload[4], status};
+            memcpy(response + 1, payload, 4);
+            relay_send(response, sizeof(response));
+        }
+        return false;
+    };
+    if (!payload || payload_len < 5 ||
+        payload_len > static_cast<int>(debug_rpc::kMaxPayload + 32)) {
+        return reject(debug_rpc::kInvalidRequest);
+    }
+    if (!g_debug_rpc_queue) return reject(debug_rpc::kBusy);
+    DebugRpcMsg *msg = new(std::nothrow) DebugRpcMsg();
+    if (!msg) return reject(debug_rpc::kBusy);
+    msg->len = static_cast<uint16_t>(payload_len);
+    memcpy(msg->data, payload, payload_len);
+    if (xQueueSend(g_debug_rpc_queue, &msg, 0) != pdTRUE) {
+        delete msg;
+        return reject(debug_rpc::kBusy);
+    }
+    return true;
+}
+
+void ws_poll_debug_rpc()
+{
+    if (!g_debug_rpc_queue || !relay_is_paired()) return;
+    DebugRpcMsg *msg = nullptr;
+    if (xQueueReceive(g_debug_rpc_queue, &msg, 0) != pdTRUE || !msg) return;
+    uint8_t framed[debug_rpc::kMaxPayload + 40];
+    framed[0] = kWsChannelDebugRpc;
+    const size_t response_len = debug_rpc::process(
+        msg->data, msg->len, framed + 1, sizeof(framed) - 1);
+    if (response_len) relay_send(framed, response_len + 1);
+    delete msg;
 }
 
 void ws_send_flash_status(uint8_t status, const char *msg) {
@@ -886,6 +934,8 @@ void ws_event_handler(void *handler_args, esp_event_base_t base,
                             delete fm;
                         }
                     }
+                } else if (channel == kWsChannelDebugRpc) {
+                    enqueue_debug_rpc(payload, payload_len);
                 } else if (channel == kWsChannelPunch && payload_len >= 1) {
                     punch_handle_relay_msg(payload, payload_len);
                 }
@@ -921,6 +971,9 @@ void ws_start_relay()
     // Init flash command queue
     if (!g_flash_queue) {
         g_flash_queue = xQueueCreate(16, sizeof(FlashMsg *));
+    }
+    if (!g_debug_rpc_queue) {
+        g_debug_rpc_queue = xQueueCreate(kDebugRpcQueueDepth, sizeof(DebugRpcMsg *));
     }
 
     // Append device code as query parameter
@@ -1359,6 +1412,8 @@ void tcp_relay_dispatch(const uint8_t *data, int len) {
                 delete fm;
             }
         }
+    } else if (channel == kWsChannelDebugRpc) {
+        enqueue_debug_rpc(payload, payload_len);
     } else if (channel == kWsChannelPunch && payload_len >= 1) {
         punch_handle_relay_msg(payload, payload_len);
     }
@@ -1799,6 +1854,9 @@ void tcp_relay_start() {
     if (!g_flash_queue) {
         g_flash_queue = xQueueCreate(16, sizeof(FlashMsg *));
     }
+    if (!g_debug_rpc_queue) {
+        g_debug_rpc_queue = xQueueCreate(kDebugRpcQueueDepth, sizeof(DebugRpcMsg *));
+    }
 
     if (!tcp_relay_connect()) {
         ESP_LOGW(kTag, "TCP relay: initial connect failed, will retry");
@@ -2088,6 +2146,7 @@ void wifi_debug_task(void *arg)
             tcp_relay_reconnect_if_needed();
         }
         ws_poll_relay();  // Process relay commands first (lowest latency)
+        ws_poll_debug_rpc(); // Execute high-level target operations near SWD
         ws_poll_flash();  // Process remote flash commands
         punch_poll();     // NAT hole punch
         el_poll_tcp();

@@ -1,5 +1,12 @@
 # DAPLink WiFi 无线调试指南
 
+## High-level network debugging
+
+The firmware and PC bridge include a target-level RPC path that avoids one WAN
+round trip per CMSIS-DAP transfer. See `docs/high-level-debug-protocol.md`, use
+`pc-tools/debug_rpc_client.py` for diagnostics, and build the Keil driver from
+`keil-agdi`.
+
 支持两种模式：局域网直连（零配置）和跨网络调试（通过中继服务器）。
 
 ## 版本概览

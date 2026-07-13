@@ -310,6 +310,7 @@ DEFAULT_DAP_PORT = 3240
 DEFAULT_SERIAL_PORT = 3241
 DEFAULT_RTT_PORT = 3242
 DEFAULT_CTRL_PORT = 3243   # local control server (CLI flash trigger)
+DEFAULT_DEBUG_RPC_PORT = 3244  # local high-level debug endpoint for AGDI
 DEFAULT_RELAY_PORT = 7000
 
 WS_CHANNEL_DAP = 0x00
@@ -318,6 +319,7 @@ WS_CHANNEL_RTT = 0x02
 WS_CHANNEL_FLASH = 0x03
 WS_CHANNEL_PUNCH = 0x04
 WS_CHANNEL_DAP_V2 = 0x05
+WS_CHANNEL_DEBUG_RPC = 0x06
 DAP_TRANSPORT_OK = 0x00
 DAP_TRANSPORT_BUSY = 0x01
 DAP_TRANSPORT_HAS_TIMING = 0x80
@@ -837,6 +839,7 @@ class BridgeEngine:
         self._pending_serial = asyncio.Queue()
         self._pending_rtt = asyncio.Queue()
         self._pending_flash = asyncio.Queue()
+        self._pending_debug_rpc = {}
         self._pending_dap_by_seq = {}
         self._predicted_dap = {}
         self._next_dap_seq = 1
@@ -885,6 +888,7 @@ class BridgeEngine:
         # Recreate asyncio Queues for the new event loop
         self._pending_dap = asyncio.Queue()
         self._pending_flash = asyncio.Queue()
+        self._pending_debug_rpc = {}
         self._pending_dap_by_seq = {}
         self._predicted_dap = {}
         self._next_dap_seq = 1
@@ -931,6 +935,36 @@ class BridgeEngine:
     def send_rtt(self, data: bytes):
         if self._loop and self._running:
             asyncio.run_coroutine_threadsafe(self._send_rtt(data), self._loop)
+
+    def forward_debug_rpc(self, frame: bytes, timeout: float = 30.0):
+        """Forward one seq+command+payload frame to the ESP32 debug executor."""
+        if not self._loop or not self._running or len(frame) < 5:
+            return None
+        return asyncio.run_coroutine_threadsafe(
+            self._forward_debug_rpc(frame, timeout), self._loop)
+
+    async def _forward_debug_rpc(self, frame: bytes, timeout: float):
+        if not self._paired:
+            raise ConnectionError("device is not paired")
+        sequence = struct.unpack_from('<I', frame, 0)[0]
+        if sequence == 0 or sequence in self._pending_debug_rpc:
+            raise ValueError("invalid or duplicate debug RPC sequence")
+        waiter = self._loop.create_future()
+        self._pending_debug_rpc[sequence] = waiter
+        try:
+            await self._relay_send(bytes([WS_CHANNEL_DEBUG_RPC]) + frame)
+            return await asyncio.wait_for(waiter, timeout=timeout)
+        finally:
+            self._pending_debug_rpc.pop(sequence, None)
+
+    def _dispatch_debug_rpc(self, payload: bytes):
+        if len(payload) < 6:
+            self.log("Debug RPC response is too short")
+            return
+        sequence = struct.unpack_from('<I', payload, 0)[0]
+        waiter = self._pending_debug_rpc.get(sequence)
+        if waiter is not None and not waiter.done():
+            waiter.set_result(payload)
 
     async def _relay_send(self, data: bytes):
         """Send channel-prefixed data via WS or TCP relay."""
@@ -1395,6 +1429,8 @@ class BridgeEngine:
                             self._rtt_rx_q.put(payload)
                         elif ch == WS_CHANNEL_FLASH:
                             await self._pending_flash.put(payload)
+                        elif ch == WS_CHANNEL_DEBUG_RPC:
+                            self._dispatch_debug_rpc(payload)
                     else:
                         await self._pending_dap.put(msg)
                 elif isinstance(msg, str):
@@ -1416,6 +1452,10 @@ class BridgeEngine:
         self._dap_info_cache.clear()
         self._punch_dap_active = False
         self._fail_all_dap_requests()
+        for waiter in list(self._pending_debug_rpc.values()):
+            if not waiter.done():
+                waiter.set_exception(ConnectionError("device disconnected"))
+        self._pending_debug_rpc.clear()
         # Wake up any blocked _forward_dap_cmd by putting sentinel
         try:
             self._pending_dap.put_nowait(None)
@@ -2079,6 +2119,8 @@ class BridgeEngine:
                         self._rtt_rx_q.put(payload)
                     elif ch == WS_CHANNEL_FLASH:
                         await self._pending_flash.put(payload)
+                    elif ch == WS_CHANNEL_DEBUG_RPC:
+                        self._dispatch_debug_rpc(payload)
                     elif ch == WS_CHANNEL_PUNCH:
                         self._handle_punch_msg(payload)
                 elif len(body) == 1:
@@ -3077,6 +3119,75 @@ class FlashControlServer(threading.Thread):
                 pass
 
 
+class DebugRpcControlServer(threading.Thread):
+    """Length-prefixed localhost endpoint consumed by the Keil AGDI driver.
+
+    Frame body is identical to the device RPC body:
+      request  = seq_le32, command, payload
+      response = seq_le32, command, status, payload
+    """
+
+    def __init__(self, engine_getter, log_queue, port=DEFAULT_DEBUG_RPC_PORT):
+        super().__init__(daemon=True)
+        self._engine_getter = engine_getter
+        self._log_q = log_queue
+        self._port = port
+
+    @staticmethod
+    def _recv_exact(conn, length):
+        data = bytearray()
+        while len(data) < length:
+            chunk = conn.recv(length - len(data))
+            if not chunk:
+                return None
+            data.extend(chunk)
+        return bytes(data)
+
+    def run(self):
+        try:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", self._port))
+            srv.listen(4)
+        except OSError as e:
+            self._log_q.put(f"Debug RPC port {self._port} unavailable: {e}")
+            return
+        self._log_q.put(f"Debug RPC ready: 127.0.0.1:{self._port}")
+        while True:
+            try:
+                conn, _ = srv.accept()
+                threading.Thread(target=self._serve_client, args=(conn,), daemon=True).start()
+            except Exception:
+                break
+
+    def _serve_client(self, conn):
+        try:
+            conn.settimeout(40)
+            while True:
+                header = self._recv_exact(conn, 2)
+                if header is None:
+                    break
+                frame_len = struct.unpack('>H', header)[0]
+                if frame_len < 5 or frame_len > 2048:
+                    break
+                frame = self._recv_exact(conn, frame_len)
+                if frame is None:
+                    break
+                engine = self._engine_getter()
+                future = engine.forward_debug_rpc(frame, timeout=35.0)
+                if future is None:
+                    break
+                response = future.result(timeout=40.0)
+                conn.sendall(struct.pack('>H', len(response)) + response)
+        except Exception as e:
+            self._log_q.put(f"Debug RPC client closed: {e}")
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def _attach_parent_console():
     """Attach a --windowed exe to the parent console so CLI output is visible
     (e.g. inside the Keil build window)."""
@@ -3161,6 +3272,8 @@ class App(tk.Tk):
 
         # Local control server for CLI-triggered remote flash (Keil After-Build)
         FlashControlServer(lambda: self.bridge_engine, self._log_q).start()
+        # High-level debug transport used by the Keil AGDI driver.
+        DebugRpcControlServer(lambda: self.bridge_engine, self._log_q).start()
 
         self._build_ui()
         self._poll_queues()

@@ -1,0 +1,14 @@
+LIBRARY EspDapAgdi
+EXPORTS
+    DllUv3Cap
+    EnumUvARM7
+    AG_Init
+    AG_MemAtt
+    AG_BpInfo
+    AG_BreakFunc
+    AG_HistFunc
+    AG_GoStep
+    AG_Serial
+    AG_MemAcc
+    AG_RegAcc
+    AG_AllReg
