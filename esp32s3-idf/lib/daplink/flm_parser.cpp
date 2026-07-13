@@ -65,21 +65,23 @@ constexpr uint32_t PT_LOAD = 1;
 constexpr uint32_t SHT_SYMTAB = 2;
 constexpr uint32_t SHT_STRTAB = 3;
 
-// Read T bytes from file at specific offset
-bool read_at(FILE *f, uint32_t offset, void *buf, size_t size)
+// Read bytes from a memory buffer at specific offset (bounds-checked)
+bool read_at(const uint8_t *base, size_t base_size, uint32_t offset, void *buf, size_t size)
 {
-    if (fseek(f, offset, SEEK_SET) != 0) return false;
-    return fread(buf, 1, size, f) == size;
+    if ((uint64_t)offset + size > base_size) return false;
+    memcpy(buf, base + offset, size);
+    return true;
 }
 
 // Find a symbol by name in the symbol table and return its value
-bool find_symbol(FILE *f, const Elf32_Shdr &symtab, const Elf32_Shdr &strtab,
+bool find_symbol(const uint8_t *base, size_t base_size,
+                 const Elf32_Shdr &symtab, const Elf32_Shdr &strtab,
                  const char *name, uint32_t &value)
 {
     uint32_t num_syms = symtab.sh_size / sizeof(Elf32_Sym);
     for (uint32_t i = 0; i < num_syms; ++i) {
         Elf32_Sym sym;
-        if (!read_at(f, symtab.sh_offset + i * sizeof(Elf32_Sym), &sym, sizeof(sym))) {
+        if (!read_at(base, base_size, symtab.sh_offset + i * sizeof(Elf32_Sym), &sym, sizeof(sym))) {
             continue;
         }
         if (sym.st_name == 0 || sym.st_name >= strtab.sh_size) {
@@ -87,9 +89,10 @@ bool find_symbol(FILE *f, const Elf32_Shdr &symtab, const Elf32_Shdr &strtab,
         }
         char sym_name[64] = {};
         uint32_t name_offset = strtab.sh_offset + sym.st_name;
-        if (!read_at(f, name_offset, sym_name, sizeof(sym_name) - 1)) {
-            continue;
-        }
+        size_t max_name = sizeof(sym_name) - 1;
+        if (name_offset >= base_size) continue;
+        if (name_offset + max_name > base_size) max_name = base_size - name_offset;
+        memcpy(sym_name, base + name_offset, max_name);
         sym_name[sizeof(sym_name) - 1] = '\0';
         if (strcmp(sym_name, name) == 0) {
             value = sym.st_value;
@@ -163,11 +166,35 @@ esp_err_t parse_file(const char *path, ParsedFlm &flm, std::string &error_messag
         return ESP_ERR_NOT_FOUND;
     }
 
+    fseek(f, 0, SEEK_END);
+    long file_size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (file_size <= 0) {
+        error_message = "Empty FLM file";
+        fclose(f);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    std::vector<uint8_t> buf(file_size);
+    size_t got = fread(buf.data(), 1, file_size, f);
+    fclose(f);
+    if (got != (size_t)file_size) {
+        error_message = "Failed to read FLM file";
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    return parse_buffer(buf.data(), buf.size(), flm, error_message);
+}
+
+esp_err_t parse_buffer(const uint8_t *data, size_t size, ParsedFlm &flm, std::string &error_message)
+{
+    flm = {};
+    flm.valid = false;
+
     // Read ELF header
     Elf32_Ehdr ehdr;
-    if (!read_at(f, 0, &ehdr, sizeof(ehdr))) {
+    if (!read_at(data, size, 0, &ehdr, sizeof(ehdr))) {
         error_message = "Failed to read ELF header";
-        fclose(f);
         return ESP_ERR_INVALID_SIZE;
     }
 
@@ -175,14 +202,12 @@ esp_err_t parse_file(const char *path, ParsedFlm &flm, std::string &error_messag
     if (ehdr.e_ident[0] != 0x7F || ehdr.e_ident[1] != 'E' ||
         ehdr.e_ident[2] != 'L' || ehdr.e_ident[3] != 'F') {
         error_message = "Not a valid ELF file";
-        fclose(f);
         return ESP_ERR_INVALID_ARG;
     }
 
     // Must be 32-bit ARM
     if (ehdr.e_ident[4] != 1 || ehdr.e_machine != 40) {
         error_message = "Not a 32-bit ARM ELF";
-        fclose(f);
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -192,7 +217,7 @@ esp_err_t parse_file(const char *path, ParsedFlm &flm, std::string &error_messag
 
     for (uint16_t i = 0; i < ehdr.e_phnum; ++i) {
         Elf32_Phdr phdr;
-        if (!read_at(f, ehdr.e_phoff + i * ehdr.e_phentsize, &phdr, sizeof(phdr))) {
+        if (!read_at(data, size, ehdr.e_phoff + i * ehdr.e_phentsize, &phdr, sizeof(phdr))) {
             continue;
         }
         if (phdr.p_type != PT_LOAD || phdr.p_filesz == 0) continue;
@@ -203,7 +228,6 @@ esp_err_t parse_file(const char *path, ParsedFlm &flm, std::string &error_messag
 
     if (code_min_addr >= code_max_addr) {
         error_message = "No loadable segments found";
-        fclose(f);
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -214,15 +238,14 @@ esp_err_t parse_file(const char *path, ParsedFlm &flm, std::string &error_messag
     // Load all PT_LOAD segments into the code blob
     for (uint16_t i = 0; i < ehdr.e_phnum; ++i) {
         Elf32_Phdr phdr;
-        if (!read_at(f, ehdr.e_phoff + i * ehdr.e_phentsize, &phdr, sizeof(phdr))) {
+        if (!read_at(data, size, ehdr.e_phoff + i * ehdr.e_phentsize, &phdr, sizeof(phdr))) {
             continue;
         }
         if (phdr.p_type != PT_LOAD || phdr.p_filesz == 0) continue;
 
         uint32_t offset_in_blob = phdr.p_vaddr - code_min_addr;
-        if (!read_at(f, phdr.p_offset, flm.code.data() + offset_in_blob, phdr.p_filesz)) {
+        if (!read_at(data, size, phdr.p_offset, flm.code.data() + offset_in_blob, phdr.p_filesz)) {
             error_message = "Failed to read load segment";
-            fclose(f);
             return ESP_ERR_INVALID_SIZE;
         }
     }
@@ -234,14 +257,14 @@ esp_err_t parse_file(const char *path, ParsedFlm &flm, std::string &error_messag
 
     for (uint16_t i = 0; i < ehdr.e_shnum; ++i) {
         Elf32_Shdr shdr;
-        if (!read_at(f, ehdr.e_shoff + i * ehdr.e_shentsize, &shdr, sizeof(shdr))) {
+        if (!read_at(data, size, ehdr.e_shoff + i * ehdr.e_shentsize, &shdr, sizeof(shdr))) {
             continue;
         }
         if (shdr.sh_type == SHT_SYMTAB) {
             symtab_shdr = shdr;
             // The linked string table
             Elf32_Shdr link_shdr;
-            if (read_at(f, ehdr.e_shoff + shdr.sh_link * ehdr.e_shentsize, &link_shdr, sizeof(link_shdr))) {
+            if (read_at(data, size, ehdr.e_shoff + shdr.sh_link * ehdr.e_shentsize, &link_shdr, sizeof(link_shdr))) {
                 strtab_shdr = link_shdr;
             }
             found_symtab = true;
@@ -252,22 +275,20 @@ esp_err_t parse_file(const char *path, ParsedFlm &flm, std::string &error_messag
     // Resolve function entry points
     flm.func = {};
     if (found_symtab) {
-        find_symbol(f, symtab_shdr, strtab_shdr, "Init", flm.func.init);
-        find_symbol(f, symtab_shdr, strtab_shdr, "UnInit", flm.func.uninit);
-        find_symbol(f, symtab_shdr, strtab_shdr, "EraseChip", flm.func.erase_chip);
-        find_symbol(f, symtab_shdr, strtab_shdr, "EraseSector", flm.func.erase_sector);
-        find_symbol(f, symtab_shdr, strtab_shdr, "ProgramPage", flm.func.program_page);
-        find_symbol(f, symtab_shdr, strtab_shdr, "Verify", flm.func.verify);
+        find_symbol(data, size, symtab_shdr, strtab_shdr, "Init", flm.func.init);
+        find_symbol(data, size, symtab_shdr, strtab_shdr, "UnInit", flm.func.uninit);
+        find_symbol(data, size, symtab_shdr, strtab_shdr, "EraseChip", flm.func.erase_chip);
+        find_symbol(data, size, symtab_shdr, strtab_shdr, "EraseSector", flm.func.erase_sector);
+        find_symbol(data, size, symtab_shdr, strtab_shdr, "ProgramPage", flm.func.program_page);
+        find_symbol(data, size, symtab_shdr, strtab_shdr, "Verify", flm.func.verify);
 
         // Find FlashDevice descriptor
         uint32_t flash_device_addr = 0;
-        if (find_symbol(f, symtab_shdr, strtab_shdr, "FlashDevice", flash_device_addr)) {
+        if (find_symbol(data, size, symtab_shdr, strtab_shdr, "FlashDevice", flash_device_addr)) {
             uint32_t fd_offset = flash_device_addr - code_min_addr;
             parse_flash_device(flm.code.data(), flm.code.size(), fd_offset, flm.device);
         }
     }
-
-    fclose(f);
 
     // Default stack size
     flm.stack_size = 512;

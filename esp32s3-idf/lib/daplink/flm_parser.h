@@ -45,5 +45,6 @@ struct ParsedFlm {
 };
 
 esp_err_t parse_file(const char *path, ParsedFlm &flm, std::string &error_message);
+esp_err_t parse_buffer(const uint8_t *data, size_t size, ParsedFlm &flm, std::string &error_message);
 
 } // namespace flm_parser

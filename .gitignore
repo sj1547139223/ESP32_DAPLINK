@@ -32,6 +32,10 @@ package-lock.json
 pc-tools/config.ini
 pc-bridge/config.ini
 
+# Local credentials and runtime logs
+*.pem
+log.txt
+
 # Binary tools (user should download separately)
 pc-tools/elaphureLink_Windows_x64_release/
 pc-tools/pip

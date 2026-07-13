@@ -348,8 +348,58 @@ setInterval(() => {
 // ─── STUN-like UDP Endpoint ──────────────────────────────────────────────────
 
 const stunServer = dgram.createSocket('udp4');
+const UDP_RELAY_MAGIC = Buffer.from('DLR2');
+const UDP_RELAY_REGISTER = 0x00;
+const UDP_RELAY_DATA = 0x01;
+const UDP_RELAY_ACK = 0x02;
+const UDP_ROLE_DEVICE = 0x01;
+const UDP_ROLE_CLIENT = 0x02;
+// code -> { device: {address, port, seen}, client: {...} }
+const udpRelayRooms = new Map();
 
 stunServer.on('message', (msg, rinfo) => {
+    // Authenticated-by-pair-code UDP relay. Registration/data packets are:
+    // ["DLR2", type, role, code_len, code..., payload...]
+    if (msg.length >= 7 && msg.subarray(0, 4).equals(UDP_RELAY_MAGIC)) {
+        const type = msg[4];
+        const role = msg[5];
+        const codeLen = msg[6];
+        if ((role !== UDP_ROLE_DEVICE && role !== UDP_ROLE_CLIENT) ||
+            codeLen < 1 || codeLen > 16 || msg.length < 7 + codeLen) return;
+        const code = msg.subarray(7, 7 + codeLen).toString('ascii').toUpperCase();
+        if (!/^[A-Z0-9]+$/.test(code)) return;
+        if (!udpRelayRooms.has(code)) {
+            udpRelayRooms.set(code, { device: null, client: null });
+        }
+        const room = udpRelayRooms.get(code);
+        const side = role === UDP_ROLE_DEVICE ? 'device' : 'client';
+        const peerSide = role === UDP_ROLE_DEVICE ? 'client' : 'device';
+        room[side] = { address: rinfo.address, port: rinfo.port, seen: Date.now() };
+
+        if (type === UDP_RELAY_REGISTER) {
+            // Only activate UDP after both endpoints have registered. This keeps
+            // new PC tools compatible with older firmware that only supports STUN.
+            const peer = room[peerSide];
+            if (peer && Date.now() - peer.seen <= 30000) {
+                const ack = Buffer.concat([UDP_RELAY_MAGIC, Buffer.from([UDP_RELAY_ACK])]);
+                stunServer.send(ack, rinfo.port, rinfo.address);
+                stunServer.send(ack, peer.port, peer.address);
+            }
+            return;
+        }
+        if (type === UDP_RELAY_DATA) {
+            const peer = room[peerSide];
+            if (!peer || Date.now() - peer.seen > 30000) return;
+            const payload = msg.subarray(7 + codeLen);
+            if (payload.length === 0 || payload.length > 2048) return;
+            const forwarded = Buffer.concat([
+                UDP_RELAY_MAGIC, Buffer.from([UDP_RELAY_DATA]), payload
+            ]);
+            stunServer.send(forwarded, peer.port, peer.address);
+        }
+        return;
+    }
+
     // Reply with sender's public address: [port_hi, port_lo, ip_ascii...]
     const ip = rinfo.address.replace('::ffff:', '');
     const resp = Buffer.alloc(2 + ip.length);
@@ -363,5 +413,14 @@ stunServer.on('error', (err) => {
 });
 
 stunServer.bind(STUN_PORT, () => {
-    console.log(`STUN UDP endpoint on port ${STUN_PORT}`);
+    console.log(`STUN + UDP DAP relay endpoint on port ${STUN_PORT}`);
 });
+
+setInterval(() => {
+    const now = Date.now();
+    for (const [code, room] of udpRelayRooms.entries()) {
+        if (room.device && now - room.device.seen > 60000) room.device = null;
+        if (room.client && now - room.client.seen > 60000) room.client = null;
+        if (!room.device && !room.client) udpRelayRooms.delete(code);
+    }
+}, 30000);

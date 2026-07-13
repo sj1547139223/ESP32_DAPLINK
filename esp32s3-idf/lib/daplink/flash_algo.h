@@ -31,4 +31,11 @@ esp_err_t program_with_flm(const char *flm_path,
                            const std::vector<hex_parser::Segment> &segments,
                            uint32_t ram_base, uint32_t ram_size);
 
+/// Program target using an FLM flash algorithm already loaded in memory
+/// (e.g., received from the PC tool over the WiFi flash channel).
+esp_err_t program_with_flm_blob(const uint8_t *flm_data, size_t flm_size,
+                                const target_probe::TargetInfo &target,
+                                const std::vector<hex_parser::Segment> &segments,
+                                uint32_t ram_base, uint32_t ram_size);
+
 } // namespace flash_algo

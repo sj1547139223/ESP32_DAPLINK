@@ -148,6 +148,10 @@ esp_err_t init()
     ESP_RETURN_ON_ERROR(uart_driver_install(board_config::kBridgeUart, 2048, 0, 0, nullptr, 0), kTag, "uart install failed");
     ESP_RETURN_ON_ERROR(uart_param_config(board_config::kBridgeUart, &uart_cfg), kTag, "uart config failed");
     ESP_RETURN_ON_ERROR(uart_set_pin(board_config::kBridgeUart, board_config::kBridgeTxPin, board_config::kBridgeRxPin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE), kTag, "uart pin config failed");
+    // UART idle level is HIGH. Keep RX biased when the target TX is
+    // disconnected or high-impedance so noise is not decoded as random bytes.
+    ESP_RETURN_ON_ERROR(gpio_set_pull_mode(board_config::kBridgeRxPin, GPIO_PULLUP_ONLY),
+                        kTag, "uart rx pull-up config failed");
 
     const tinyusb_config_cdcacm_t acm_cfg = {
         .cdc_port = TINYUSB_CDC_ACM_0,

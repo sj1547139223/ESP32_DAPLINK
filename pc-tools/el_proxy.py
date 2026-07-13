@@ -465,7 +465,10 @@ class ElProxy:
                 if pos >= len(buf):
                     return -1
                 req = buf[pos]; pos += 1
-                if (req & 0x02) == 0:  # Write
+                # Writes, ValueMatch and MatchMask each include a 32-bit value.
+                if (req & 0x02) == 0 or (req & 0x30) != 0:
+                    if pos + 4 > len(buf):
+                        return -1
                     pos += 4
             return pos - offset
 
@@ -548,6 +551,56 @@ class ElProxy:
             0x13: "SWD_Config", 0x7F: "ExecuteCmd",
         }
 
+        def _command_detail(command):
+            """Expose batch size and read/write mix in timing diagnostics."""
+            if not command:
+                return "len=0"
+
+            def transfer_detail(buf, offset=0):
+                cmd = buf[offset]
+                if cmd == ID_DAP_Transfer and len(buf) >= offset + 3:
+                    count = buf[offset + 2]
+                    pos = offset + 3
+                    reads = writes = 0
+                    for _ in range(count):
+                        if pos >= len(buf):
+                            break
+                        request = buf[pos]
+                        pos += 1
+                        if request & 0x02:
+                            reads += 1
+                        else:
+                            writes += 1
+                        if (request & 0x02) == 0 or request & 0x30:
+                            pos += 4
+                    return f"count={count} R={reads} W={writes}"
+                if cmd == ID_DAP_TransferBlock and len(buf) >= offset + 5:
+                    count = buf[offset + 2] | (buf[offset + 3] << 8)
+                    direction = "R" if buf[offset + 4] & 0x02 else "W"
+                    return f"count={count} dir={direction}"
+                return None
+
+            detail = transfer_detail(command)
+            if detail:
+                return f"len={len(command)} {detail}"
+            if command[0] == 0x7F and len(command) >= 2:
+                summaries = []
+                offset = 2
+                for _ in range(command[1]):
+                    if offset >= len(command):
+                        break
+                    sub_detail = transfer_detail(command, offset)
+                    if sub_detail:
+                        summaries.append(sub_detail)
+                    sub_len = self._cmd_length(command, offset)
+                    if sub_len <= 0:
+                        break
+                    offset += sub_len
+                suffix = " ".join(summaries)
+                return f"len={len(command)} sub={command[1]}" + (
+                    f" [{suffix}]" if suffix else "")
+            return f"len={len(command)}"
+
         while self._running:
             # Wait for RDDI to produce a command
             result = _wait_event(self._producer_event, 500)
@@ -597,10 +650,11 @@ class ElProxy:
 
             # Log slow commands (> 20ms) and periodic summary
             _cmd_name = _CMD_NAME.get(cmd_data[0], f"0x{cmd_data[0]:02X}")
+            _detail = _command_detail(cmd_data)
             if _elapsed_ms > 20:
-                self._log(f"[DAP #{_cmd_count:3d} +{_total_ms:.0f}ms] {_cmd_name} SLOW {_elapsed_ms:.1f}ms len={len(cmd_data)}")
+                self._log(f"[DAP #{_cmd_count:3d} +{_total_ms:.0f}ms] {_cmd_name} SLOW {_elapsed_ms:.1f}ms {_detail}")
             elif _cmd_count <= 30 or _cmd_count % 50 == 0:
-                self._log(f"[DAP #{_cmd_count:3d} +{_total_ms:.0f}ms] {_cmd_name} {_elapsed_ms:.1f}ms")
+                self._log(f"[DAP #{_cmd_count:3d} +{_total_ms:.0f}ms] {_cmd_name} {_elapsed_ms:.1f}ms {_detail}")
 
             # Cache DAP_Info responses for future use
             if cmd_data[0] == ID_DAP_Info and len(cmd_data) >= 2 and resp:

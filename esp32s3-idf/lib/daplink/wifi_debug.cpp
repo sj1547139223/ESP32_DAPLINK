@@ -16,6 +16,7 @@
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
@@ -39,6 +40,7 @@ constexpr int kElTcpPort = 3240;          // elaphureLink TCP server port
 constexpr int kSerialTcpPort = 3241;      // Serial bridge TCP port
 constexpr int kRttTcpPort = 3242;         // RTT TCP port
 constexpr size_t kBufSize = 1500;         // elaphureLink recommends >= 1400
+constexpr int8_t kWifiTxPowerQdbm = 60;   // 15 dBm, unit is 0.25 dBm
 constexpr uint32_t kElIdentifier = 0x8a656c70;
 constexpr uint32_t kElCmdHandshake = 0x00000000;
 constexpr uint32_t kElDapVersion = 0x00000001;
@@ -75,6 +77,8 @@ struct DapCmdMsg {
     uint8_t data[kBufSize];
     uint16_t len;
     bool from_udp;
+    bool sequenced;
+    uint32_t sequence;
 };
 constexpr int kDapCmdQueueDepth = 8;
 static QueueHandle_t g_dap_cmd_queue = nullptr;
@@ -89,6 +93,8 @@ int g_tcp_rx_len = 0;
 // Shared buffers (only accessed from wifi_debug task)
 uint8_t g_recv_buf[kBufSize];
 uint8_t g_resp_buf[kBufSize];
+uint8_t g_el_rx_buf[4096];
+size_t g_el_rx_len = 0;
 
 // Serial TCP bridge state
 int g_serial_listen_fd = -1;
@@ -101,15 +107,23 @@ constexpr uint8_t kWsChannelSerial = 0x01;
 constexpr uint8_t kWsChannelRtt = 0x02;
 constexpr uint8_t kWsChannelFlash = 0x03;
 constexpr uint8_t kWsChannelPunch = 0x04;  // NAT hole punch coordination
+constexpr uint8_t kWsChannelDapV2 = 0x05;  // [channel, seq_le32, DAP...]
+constexpr uint8_t kDapTransportOk = 0x00;
+constexpr uint8_t kDapTransportBusy = 0x01;
+constexpr uint8_t kDapTransportHasTiming = 0x80;
 
 // Punch sub-commands
 constexpr uint8_t kPunchMyPort = 0x01;     // [0x04, 0x01, port_hi, port_lo] = my UDP port
 constexpr uint8_t kPunchDirect = 0x02;     // [0x04, 0x02] = switching to direct UDP for DAP
+constexpr uint8_t kPunchMyLanIp = 0x03;    // [0x04, 0x03, ip_len, ip...] = my LAN IP for subnet check
 
 // Remote flash sub-commands (PC → ESP32)
 constexpr uint8_t kFlashCmdStart = 0x01;
 constexpr uint8_t kFlashCmdData = 0x02;
 constexpr uint8_t kFlashCmdFinish = 0x03;
+constexpr uint8_t kFlashCmdAlgoStart = 0x04;  // [cmd, ram_base_le(4), ram_size_le(4), total_len_le(4)]
+constexpr uint8_t kFlashCmdAlgoData = 0x05;   // [cmd, flm_bytes...]
+constexpr uint8_t kFlashCmdAlgoEnd = 0x06;    // [cmd]
 
 // Remote flash response status (ESP32 → PC)
 constexpr uint8_t kFlashStatusOk = 0x00;
@@ -134,6 +148,13 @@ bool g_ws_rtt_ready = false;
 std::vector<hex_parser::Segment> g_flash_segments;
 bool g_flash_in_progress = false;
 
+// Session-only FLM algorithm pushed from the PC tool (kept in RAM, never persisted)
+std::vector<uint8_t> g_flash_flm_blob;
+bool g_flash_flm_active = false;
+uint32_t g_flash_flm_ram_base = 0x20000000;
+uint32_t g_flash_flm_ram_size = 0;
+uint32_t g_flash_flm_expected = 0;
+
 // NAT hole punch state
 enum PunchState {
     PUNCH_IDLE = 0,
@@ -146,6 +167,7 @@ enum PunchState {
 PunchState g_punch_state = PUNCH_IDLE;
 int g_punch_udp_fd = -1;
 bool g_punch_dap_active = false;   // true = use direct UDP for DAP
+bool g_udp_relay_active = false;   // true = DAP UDP is forwarded by relay server
 uint16_t g_punch_peer_udp_port = 0;
 uint16_t g_punch_my_ext_port = 0;     // my external UDP port (from STUN)
 struct sockaddr_in g_punch_peer_addr = {};   // peer's public address (from pairing)
@@ -160,6 +182,11 @@ constexpr int kStunMaxRetries = 10;          // Max STUN probe retries
 constexpr char kPunchMagic[] = "DAPLINK_PUNCH";
 constexpr char kPunchAck[] = "DAPLINK_PUNCH_ACK";
 constexpr int kStunPort = 7002;              // STUN UDP port on relay server
+constexpr char kUdpRelayMagic[] = "DLR2";
+constexpr uint8_t kUdpRelayRegister = 0x00;
+constexpr uint8_t kUdpRelayData = 0x01;
+constexpr uint8_t kUdpRelayAck = 0x02;
+constexpr uint8_t kUdpRelayRoleDevice = 0x01;
 
 // Flash command queue (from WS event handler to main loop)
 struct FlashMsg {
@@ -178,6 +205,20 @@ void punch_start(const char *peer_ip, uint16_t peer_port);
 void punch_handle_relay_msg(const uint8_t *payload, int len);
 void punch_poll();
 void punch_send_dap_response(const uint8_t *data, size_t len);
+void punch_send_udp_relay_register();
+void punch_send_udp_relay_data(const uint8_t *data, size_t len);
+
+uint32_t read_u32_le(const uint8_t *data) {
+    return (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
+           ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+}
+
+void write_u32_le(uint8_t *data, uint32_t value) {
+    data[0] = (uint8_t)value;
+    data[1] = (uint8_t)(value >> 8);
+    data[2] = (uint8_t)(value >> 16);
+    data[3] = (uint8_t)(value >> 24);
+}
 
 bool relay_is_paired() {
     if (g_tcp_relay_mode) return g_tcp_relay_paired;
@@ -191,6 +232,77 @@ void relay_send(const uint8_t *data, size_t len) {
     } else if (g_ws_client) {
         esp_websocket_client_send_bin(g_ws_client, (const char *)data, len, portMAX_DELAY);
     }
+}
+
+void send_dap_transport_response(bool via_udp, bool sequenced, uint32_t sequence,
+                                 uint8_t transport_status,
+                                 const uint8_t *payload, size_t payload_len,
+                                 uint32_t device_us = 0) {
+    if (!sequenced) {
+        if (transport_status != kDapTransportOk || !payload || payload_len == 0) return;
+        if (via_udp) {
+            punch_send_dap_response(payload, payload_len);
+        } else {
+            uint8_t framed[kBufSize + 1];
+            if (payload_len > kBufSize) payload_len = kBufSize;
+            framed[0] = kWsChannelDap;
+            memcpy(framed + 1, payload, payload_len);
+            relay_send(framed, payload_len + 1);
+        }
+        return;
+    }
+
+    // V2 response: [channel, seq_le32, status|timing, device_us_le32, DAP...]
+    uint8_t framed[kBufSize + 10];
+    if (payload_len > kBufSize) payload_len = kBufSize;
+    framed[0] = kWsChannelDapV2;
+    write_u32_le(framed + 1, sequence);
+    framed[5] = transport_status | kDapTransportHasTiming;
+    write_u32_le(framed + 6, device_us);
+    if (payload && payload_len > 0) memcpy(framed + 10, payload, payload_len);
+    if (via_udp) {
+        if (g_punch_udp_fd >= 0 && g_punch_dap_active) {
+            if (g_udp_relay_active) {
+                punch_send_udp_relay_data(framed, payload_len + 10);
+            } else {
+                sendto(g_punch_udp_fd, framed, payload_len + 10, 0,
+                       (struct sockaddr *)&g_punch_direct_addr, sizeof(g_punch_direct_addr));
+            }
+        }
+    } else {
+        relay_send(framed, payload_len + 10);
+    }
+}
+
+bool enqueue_dap_command(const uint8_t *payload, int payload_len, bool from_udp,
+                         bool sequenced, uint32_t sequence) {
+    if (!payload || payload_len <= 0 || payload_len > (int)kBufSize || !g_dap_cmd_queue) {
+        return false;
+    }
+    DapCmdMsg *msg = new(std::nothrow) DapCmdMsg();
+    if (!msg) {
+        if (sequenced) {
+            send_dap_transport_response(from_udp, true, sequence,
+                                        kDapTransportBusy, nullptr, 0);
+        }
+        return false;
+    }
+    memcpy(msg->data, payload, payload_len);
+    msg->len = payload_len;
+    msg->from_udp = from_udp;
+    msg->sequenced = sequenced;
+    msg->sequence = sequence;
+    if (xQueueSend(g_dap_cmd_queue, &msg, 0) != pdTRUE) {
+        delete msg;
+        ESP_LOGW(kTag, "DAP queue full: seq=%lu len=%d",
+                 (unsigned long)sequence, payload_len);
+        if (sequenced) {
+            send_dap_transport_response(from_udp, true, sequence,
+                                        kDapTransportBusy, nullptr, 0);
+        }
+        return false;
+    }
+    return true;
 }
 
 void ws_send_flash_status(uint8_t status, const char *msg) {
@@ -358,8 +470,11 @@ esp_err_t init_wifi()
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), kTag, "set STA mode");
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg), kTag, "set config");
     ESP_RETURN_ON_ERROR(esp_wifi_start(), kTag, "wifi start");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_ps(WIFI_PS_NONE), kTag, "disable WiFi power save");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_max_tx_power(kWifiTxPowerQdbm), kTag, "set WiFi TX power");
 
-    ESP_LOGI(kTag, "WiFi STA starting, SSID=%s", g_ssid);
+    ESP_LOGI(kTag, "WiFi STA starting, SSID=%s, TX power=%d qdbm",
+             g_ssid, kWifiTxPowerQdbm);
     return ESP_OK;
 }
 
@@ -475,11 +590,11 @@ size_t dap_request_size(const uint8_t *cmd, size_t max_len)
             if (pos >= max_len) return 0;
             uint8_t req = cmd[pos++];
             bool is_read = (req & 0x02) != 0;
-            bool is_match_mask = (req & 0x20) != 0;
-            if (!is_read || is_match_mask) {
-                pos += 4;  // write data or match mask value
+            bool has_match_value = (req & 0x30) != 0;
+            if (!is_read || has_match_value) {
+                pos += 4;  // write data, match value, or match mask
             }
-            // MatchValue (bit4) and Timestamp (bit7) don't add data bytes
+            // Timestamp (bit7) doesn't add request data bytes.
         }
         return pos;
     }
@@ -499,6 +614,42 @@ size_t dap_request_size(const uint8_t *cmd, size_t max_len)
     default:
         return 0;  // Unknown command
     }
+}
+
+bool is_known_dap_command(uint8_t command)
+{
+    switch (command) {
+    case 0x00: case 0x01: case 0x02: case 0x03: case 0x04:
+    case 0x05: case 0x06: case 0x07: case 0x08: case 0x09:
+    case 0x0A: case 0x10: case 0x11: case 0x12: case 0x13:
+    case 0x7F:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Return one complete command size from the elaphureLink TCP stream.
+// Zero means the current bytes contain only a partial command.
+size_t el_stream_command_size(const uint8_t *data, size_t len)
+{
+    if (!data || len == 0) return 0;
+    if (data[0] != 0x7F) {
+        size_t command_len = dap_request_size(data, len);
+        if (command_len > len) return 0;
+        if (command_len == 0) return is_known_dap_command(data[0]) ? 0 : 1;
+        return command_len;
+    }
+
+    if (len < 2) return 0;
+    size_t pos = 2;
+    for (uint8_t i = 0; i < data[1]; ++i) {
+        if (pos >= len) return 0;
+        size_t sub_len = dap_request_size(data + pos, len - pos);
+        if (sub_len == 0 || pos + sub_len > len) return 0;
+        pos += sub_len;
+    }
+    return pos;
 }
 
 void el_process_execute_commands(const uint8_t *data, size_t len)
@@ -550,6 +701,29 @@ void el_process_dap_command(const uint8_t *data, size_t len)
     }
 }
 
+void el_process_rx_stream()
+{
+    while (g_el_rx_len > 0) {
+        if (!g_el_handshake_done) {
+            if (g_el_rx_len < 12) return;
+            el_handle_handshake(g_el_rx_buf, 12);
+            if (!g_el_handshake_done) {
+                g_el_rx_len = 0;
+                return;
+            }
+            memmove(g_el_rx_buf, g_el_rx_buf + 12, g_el_rx_len - 12);
+            g_el_rx_len -= 12;
+            continue;
+        }
+
+        size_t command_len = el_stream_command_size(g_el_rx_buf, g_el_rx_len);
+        if (command_len == 0) return;
+        el_process_dap_command(g_el_rx_buf, command_len);
+        memmove(g_el_rx_buf, g_el_rx_buf + command_len, g_el_rx_len - command_len);
+        g_el_rx_len -= command_len;
+    }
+}
+
 void el_poll_tcp()
 {
     if (g_listen_fd < 0) return;
@@ -568,7 +742,10 @@ void el_poll_tcp()
     // Use short timeout when WS relay command is pending to minimize latency.
     // Otherwise 5ms timeout lets Core 1 yield for lwIP + IDLE WDT.
     bool dap_pending = g_dap_cmd_queue && uxQueueMessagesWaiting(g_dap_cmd_queue) > 0;
-    int us = (dap_pending || g_ws_serial_ready || g_ws_rtt_ready) ? 0 : 5000;
+    // The local elaphureLink listener is idle while relay mode is active;
+    // never let its select() timeout stall relay polling.
+    int us = (g_tcp_relay_mode || dap_pending || g_ws_serial_ready || g_ws_rtt_ready)
+                 ? 0 : 5000;
     struct timeval tv = { .tv_sec = 0, .tv_usec = us };
     int sel = select(max_fd + 1, &read_fds, nullptr, nullptr, &tv);
     if (sel <= 0) return;
@@ -583,6 +760,7 @@ void el_poll_tcp()
             inet_ntoa_r(client_addr.sin_addr, ip, sizeof(ip));
             ESP_LOGW(kTag, "EL client connected from %s", ip);
             g_el_handshake_done = false;
+            g_el_rx_len = 0;
 
             // Set client socket to non-blocking
             int flags = fcntl(g_client_fd, F_GETFL, 0);
@@ -601,10 +779,13 @@ void el_poll_tcp()
 
     int n = recv(g_client_fd, g_recv_buf, sizeof(g_recv_buf), 0);
     if (n > 0) {
-        if (!g_el_handshake_done) {
-            el_handle_handshake(g_recv_buf, n);
+        if (g_el_rx_len + (size_t)n > sizeof(g_el_rx_buf)) {
+            ESP_LOGW(kTag, "EL rx stream overflow, dropping buffered bytes");
+            g_el_rx_len = 0;
         } else {
-            el_process_dap_command(g_recv_buf, n);
+            memcpy(g_el_rx_buf + g_el_rx_len, g_recv_buf, n);
+            g_el_rx_len += n;
+            el_process_rx_stream();
         }
     } else if (n == 0) {
         // Client disconnected
@@ -612,11 +793,13 @@ void el_poll_tcp()
         close(g_client_fd);
         g_client_fd = -1;
         g_el_handshake_done = false;
+        g_el_rx_len = 0;
     } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
         ESP_LOGW(kTag, "EL recv error: %d", errno);
         close(g_client_fd);
         g_client_fd = -1;
         g_el_handshake_done = false;
+        g_el_rx_len = 0;
     }
 }
 
@@ -669,16 +852,12 @@ void ws_event_handler(void *handler_args, esp_event_base_t base,
                 uint8_t channel = ((const uint8_t *)data->data_ptr)[0];
                 const uint8_t *payload = ((const uint8_t *)data->data_ptr) + 1;
                 int payload_len = data->data_len - 1;
-                if (channel == kWsChannelDap && payload_len <= (int)kBufSize && g_dap_cmd_queue) {
-                    DapCmdMsg *msg = new(std::nothrow) DapCmdMsg();
-                    if (msg) {
-                        memcpy(msg->data, payload, payload_len);
-                        msg->len = payload_len;
-                        msg->from_udp = false;
-                        if (xQueueSend(g_dap_cmd_queue, &msg, 0) != pdTRUE) {
-                            delete msg;
-                        }
-                    }
+                if (channel == kWsChannelDap) {
+                    enqueue_dap_command(payload, payload_len, false, false, 0);
+                } else if (channel == kWsChannelDapV2 && payload_len >= 5) {
+                    uint32_t sequence = read_u32_le(payload);
+                    enqueue_dap_command(payload + 4, payload_len - 4,
+                                        false, true, sequence);
                 } else if (channel == kWsChannelSerial && payload_len <= (int)sizeof(g_ws_serial_buf)) {
                     memcpy(g_ws_serial_buf, payload, payload_len);
                     g_ws_serial_len = payload_len;
@@ -699,6 +878,9 @@ void ws_event_handler(void *handler_args, esp_event_base_t base,
                             if (payload_len > 5) {
                                 fm->data.assign(payload + 5, payload + payload_len);
                             }
+                        } else if ((cmd == kFlashCmdAlgoStart || cmd == kFlashCmdAlgoData) &&
+                                   payload_len > 1) {
+                            fm->data.assign(payload + 1, payload + payload_len);
                         }
                         if (xQueueSend(g_flash_queue, &fm, 0) != pdTRUE) {
                             delete fm;
@@ -709,17 +891,8 @@ void ws_event_handler(void *handler_args, esp_event_base_t base,
                 }
             } else if (data->data_len > 0) {
                 // Legacy: no prefix, treat as DAP for backward compatibility
-                if (data->data_len <= (int)kBufSize && g_dap_cmd_queue) {
-                    DapCmdMsg *msg = new(std::nothrow) DapCmdMsg();
-                    if (msg) {
-                        memcpy(msg->data, data->data_ptr, data->data_len);
-                        msg->len = data->data_len;
-                        msg->from_udp = false;
-                        if (xQueueSend(g_dap_cmd_queue, &msg, 0) != pdTRUE) {
-                            delete msg;
-                        }
-                    }
-                }
+                enqueue_dap_command((const uint8_t *)data->data_ptr,
+                                    data->data_len, false, false, 0);
             }
         }
         break;
@@ -778,6 +951,7 @@ void ws_poll_relay()
 
     DapCmdMsg *msg = nullptr;
     if (xQueueReceive(g_dap_cmd_queue, &msg, 0) != pdTRUE || !msg) return;
+    int64_t device_started_us = esp_timer_get_time();
 
     // Need either relay paired OR punch active
     if (!relay_is_paired() && !g_punch_dap_active) {
@@ -793,11 +967,10 @@ void ws_poll_relay()
         // DAP_ExecuteCommands batch — process sub-commands individually
         uint8_t num_cmds = cmd_buf[1];
         size_t in_pos = 2;
-        size_t out_pos = via_udp ? 2 : 3;  // UDP: [0x7F, num], relay: [channel, 0x7F, num]
+        size_t out_pos = 2;
 
-        if (!via_udp) g_resp_buf[0] = kWsChannelDap;
-        g_resp_buf[via_udp ? 0 : 1] = 0x7F;
-        g_resp_buf[via_udp ? 1 : 2] = num_cmds;
+        g_resp_buf[0] = 0x7F;
+        g_resp_buf[1] = num_cmds;
 
         uint8_t sub_resp[256];
 
@@ -819,27 +992,17 @@ void ws_poll_relay()
             in_pos += cmd_size;
         }
 
-        if (via_udp) {
-            // Send via direct UDP (with channel prefix for consistency)
-            punch_send_dap_response(g_resp_buf, out_pos);
-        } else {
-            relay_send(g_resp_buf, out_pos);
-        }
+        uint32_t device_us = (uint32_t)(esp_timer_get_time() - device_started_us);
+        send_dap_transport_response(via_udp, msg->sequenced, msg->sequence,
+                                    kDapTransportOk, g_resp_buf, out_pos, device_us);
     } else {
         // Single CMSIS-DAP command
-        if (via_udp) {
-            size_t resp_len = cmsis_dap::process_command(
-                cmd_buf, cmd_len, g_resp_buf, sizeof(g_resp_buf));
-            if (resp_len > 0) {
-                punch_send_dap_response(g_resp_buf, resp_len);
-            }
-        } else {
-            size_t resp_len = cmsis_dap::process_command(
-                cmd_buf, cmd_len, g_resp_buf + 1, sizeof(g_resp_buf) - 1);
-            if (resp_len > 0) {
-                g_resp_buf[0] = kWsChannelDap;
-                relay_send(g_resp_buf, resp_len + 1);
-            }
+        size_t resp_len = cmsis_dap::process_command(
+            cmd_buf, cmd_len, g_resp_buf, sizeof(g_resp_buf));
+        if (resp_len > 0) {
+            uint32_t device_us = (uint32_t)(esp_timer_get_time() - device_started_us);
+            send_dap_transport_response(via_udp, msg->sequenced, msg->sequence,
+                                        kDapTransportOk, g_resp_buf, resp_len, device_us);
         }
     }
 
@@ -858,7 +1021,63 @@ void ws_poll_flash()
         ESP_LOGI(kTag, "Remote flash: START");
         g_flash_segments.clear();
         g_flash_in_progress = true;
+        // Each session must re-send the algorithm after START; otherwise built-in
+        // detection is used.
+        g_flash_flm_blob.clear();
+        g_flash_flm_blob.shrink_to_fit();
+        g_flash_flm_active = false;
+        g_flash_flm_expected = 0;
         ws_send_flash_status(kFlashStatusOk, "ready");
+        break;
+    }
+    case kFlashCmdAlgoStart: {
+        if (fm->data.size() < 12) {
+            ws_send_flash_status(kFlashStatusError, "algo hdr");
+            break;
+        }
+        g_flash_flm_ram_base = read_u32_le(fm->data.data());
+        g_flash_flm_ram_size = read_u32_le(fm->data.data() + 4);
+        g_flash_flm_expected = read_u32_le(fm->data.data() + 8);
+        constexpr uint32_t kMaxFlmSize = 256 * 1024;
+        if (g_flash_flm_expected == 0 || g_flash_flm_expected > kMaxFlmSize) {
+            ws_send_flash_status(kFlashStatusError, "algo size");
+            break;
+        }
+        g_flash_flm_blob.clear();
+        g_flash_flm_blob.reserve(g_flash_flm_expected);
+        g_flash_flm_active = true;
+        ESP_LOGI(kTag, "Remote flash: ALGO start len=%lu ram=0x%08lx/%lu",
+                 (unsigned long)g_flash_flm_expected,
+                 (unsigned long)g_flash_flm_ram_base,
+                 (unsigned long)g_flash_flm_ram_size);
+        ws_send_flash_status(kFlashStatusOk, "algo ready");
+        break;
+    }
+    case kFlashCmdAlgoData: {
+        if (!g_flash_flm_active) {
+            ws_send_flash_status(kFlashStatusError, "algo not started");
+            break;
+        }
+        if (g_flash_flm_blob.size() + fm->data.size() > g_flash_flm_expected) {
+            g_flash_flm_active = false;
+            g_flash_flm_blob.clear();
+            ws_send_flash_status(kFlashStatusError, "algo overflow");
+            break;
+        }
+        g_flash_flm_blob.insert(g_flash_flm_blob.end(), fm->data.begin(), fm->data.end());
+        ws_send_flash_status(kFlashStatusOk, "ok");
+        break;
+    }
+    case kFlashCmdAlgoEnd: {
+        if (!g_flash_flm_active || g_flash_flm_blob.size() != g_flash_flm_expected) {
+            g_flash_flm_active = false;
+            g_flash_flm_blob.clear();
+            ws_send_flash_status(kFlashStatusError, "algo incomplete");
+            break;
+        }
+        ESP_LOGI(kTag, "Remote flash: ALGO received %u bytes",
+                 (unsigned)g_flash_flm_blob.size());
+        ws_send_flash_status(kFlashStatusOk, "algo ok");
         break;
     }
     case kFlashCmdData: {
@@ -893,7 +1112,14 @@ void ws_poll_flash()
             break;
         }
         ESP_LOGI(kTag, "Remote flash: PROGRAMMING %u segments", (unsigned)g_flash_segments.size());
-        ws_send_flash_status(kFlashStatusProgress, "probing");
+
+        const bool use_pushed_flm = g_flash_flm_active &&
+                                    g_flash_flm_blob.size() == g_flash_flm_expected &&
+                                    !g_flash_flm_blob.empty();
+        // With a pushed FLM the probe is only needed to establish the SWD
+        // connection; its built-in chip identification is not used.
+        ws_send_flash_status(kFlashStatusProgress,
+                             use_pushed_flm ? "connecting" : "probing");
 
         target_probe::TargetInfo target;
         if (target_probe::probe(target) != ESP_OK) {
@@ -902,22 +1128,39 @@ void ws_poll_flash()
             g_flash_segments.clear();
             break;
         }
-        ws_send_flash_status(kFlashStatusProgress, target.name.c_str());
-
-        hex_parser::ParsedHexImage image;
-        image.segments = g_flash_segments;
-        for (const auto &seg : g_flash_segments) {
-            if (seg.address < image.lowest_address)
-                image.lowest_address = seg.address;
+        if (!use_pushed_flm) {
+            ws_send_flash_status(kFlashStatusProgress, target.name.c_str());
         }
-        const auto selection = flash_algo::select_algorithm(image, target);
-        ESP_LOGI(kTag, "Remote flash: algo=%s target=%s",
-                 selection.algorithm_name, target.name.c_str());
-        ws_send_flash_status(kFlashStatusProgress, selection.algorithm_name);
+        esp_err_t err;
+        if (use_pushed_flm) {
+            // PC tool supplied the flash algorithm: use it directly, skip
+            // built-in chip identification.
+            ESP_LOGI(kTag, "Remote flash: using pushed FLM (%u bytes, ram=0x%08lx/%lu)",
+                     (unsigned)g_flash_flm_blob.size(),
+                     (unsigned long)g_flash_flm_ram_base,
+                     (unsigned long)g_flash_flm_ram_size);
+            ws_send_flash_status(kFlashStatusProgress, "pushed FLM");
+            err = flash_algo::program_with_flm_blob(g_flash_flm_blob.data(),
+                                                    g_flash_flm_blob.size(),
+                                                    target, g_flash_segments,
+                                                    g_flash_flm_ram_base,
+                                                    g_flash_flm_ram_size);
+        } else {
+            hex_parser::ParsedHexImage image;
+            image.segments = g_flash_segments;
+            for (const auto &seg : g_flash_segments) {
+                if (seg.address < image.lowest_address)
+                    image.lowest_address = seg.address;
+            }
+            const auto selection = flash_algo::select_algorithm(image, target);
+            ESP_LOGI(kTag, "Remote flash: algo=%s target=%s",
+                     selection.algorithm_name, target.name.c_str());
+            ws_send_flash_status(kFlashStatusProgress, selection.algorithm_name);
 
-        esp_err_t err = flash_algo::program_target(selection, target, g_flash_segments);
+            err = flash_algo::program_target(selection, target, g_flash_segments);
+        }
 
-        if (err != ESP_OK) {
+        if (err != ESP_OK && !use_pushed_flm) {
             // Try FLM fallback: switch to APP mount to read algo files from USB volume
             ESP_LOGW(kTag, "Built-in algorithm failed (%s), trying FLM fallback",
                      esp_err_to_name(err));
@@ -969,6 +1212,10 @@ void ws_poll_flash()
 
         g_flash_in_progress = false;
         g_flash_segments.clear();
+        g_flash_flm_active = false;
+        g_flash_flm_blob.clear();
+        g_flash_flm_blob.shrink_to_fit();
+        g_flash_flm_expected = 0;
         break;
     }
     default:
@@ -983,12 +1230,30 @@ void ws_poll_flash()
 
 void tcp_relay_send_raw(const uint8_t *data, size_t len) {
     if (g_tcp_relay_fd < 0 || !g_tcp_relay_paired || len == 0) return;
-    // Length-prefixed: [len_hi, len_lo, data...]
-    uint8_t hdr[2];
-    hdr[0] = (len >> 8) & 0xFF;
-    hdr[1] = len & 0xFF;
-    send(g_tcp_relay_fd, hdr, 2, 0);
-    send(g_tcp_relay_fd, data, len, 0);
+    // Length-prefixed: [len_hi, len_lo, data...]. Keep header and payload in
+    // one TCP write; separate tiny writes can trigger extra delayed-ACK/event
+    // cycles at the relay even with TCP_NODELAY enabled.
+    if (len > kBufSize + 10) return;
+    uint8_t frame[kBufSize + 12];
+    frame[0] = (len >> 8) & 0xFF;
+    frame[1] = len & 0xFF;
+    memcpy(frame + 2, data, len);
+    size_t total = len + 2;
+    size_t sent = 0;
+    while (sent < total) {
+        int n = send(g_tcp_relay_fd, frame + sent, total - sent, 0);
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            taskYIELD();
+            continue;
+        }
+        ESP_LOGW(kTag, "TCP relay send failed: errno=%d sent=%u/%u",
+                 errno, (unsigned)sent, (unsigned)total);
+        break;
+    }
 }
 
 bool tcp_relay_connect() {
@@ -1061,16 +1326,12 @@ void tcp_relay_dispatch(const uint8_t *data, int len) {
     const uint8_t *payload = data + 1;
     int payload_len = len - 1;
 
-    if (channel == kWsChannelDap && payload_len <= (int)kBufSize && g_dap_cmd_queue) {
-        DapCmdMsg *msg = new(std::nothrow) DapCmdMsg();
-        if (msg) {
-            memcpy(msg->data, payload, payload_len);
-            msg->len = payload_len;
-            msg->from_udp = false;
-            if (xQueueSend(g_dap_cmd_queue, &msg, 0) != pdTRUE) {
-                delete msg;
-            }
-        }
+    if (channel == kWsChannelDap) {
+        enqueue_dap_command(payload, payload_len, false, false, 0);
+    } else if (channel == kWsChannelDapV2 && payload_len >= 5) {
+        uint32_t sequence = read_u32_le(payload);
+        enqueue_dap_command(payload + 4, payload_len - 4,
+                            false, true, sequence);
     } else if (channel == kWsChannelSerial && payload_len <= (int)sizeof(g_ws_serial_buf)) {
         memcpy(g_ws_serial_buf, payload, payload_len);
         g_ws_serial_len = payload_len;
@@ -1090,6 +1351,9 @@ void tcp_relay_dispatch(const uint8_t *data, int len) {
                 if (payload_len > 5) {
                     fm->data.assign(payload + 5, payload + payload_len);
                 }
+            } else if ((cmd == kFlashCmdAlgoStart || cmd == kFlashCmdAlgoData) &&
+                       payload_len > 1) {
+                fm->data.assign(payload + 1, payload + payload_len);
             }
             if (xQueueSend(g_flash_queue, &fm, 0) != pdTRUE) {
                 delete fm;
@@ -1225,6 +1489,35 @@ void tcp_relay_poll() {
 
 // ----- NAT Hole Punch (STUN-assisted) -----
 
+void punch_send_udp_relay_register() {
+    if (g_punch_udp_fd < 0 || g_device_code[0] == '\0') return;
+    size_t code_len = strlen(g_device_code);
+    if (code_len == 0 || code_len > 16) return;
+    uint8_t packet[7 + 16] = {};
+    memcpy(packet, kUdpRelayMagic, 4);
+    packet[4] = kUdpRelayRegister;
+    packet[5] = kUdpRelayRoleDevice;
+    packet[6] = (uint8_t)code_len;
+    memcpy(packet + 7, g_device_code, code_len);
+    sendto(g_punch_udp_fd, packet, 7 + code_len, 0,
+           (struct sockaddr *)&g_punch_stun_addr, sizeof(g_punch_stun_addr));
+}
+
+void punch_send_udp_relay_data(const uint8_t *data, size_t len) {
+    if (g_punch_udp_fd < 0 || !data || len == 0 || g_device_code[0] == '\0') return;
+    size_t code_len = strlen(g_device_code);
+    if (code_len == 0 || code_len > 16 || len > kBufSize + 10) return;
+    uint8_t packet[kBufSize + 33];
+    memcpy(packet, kUdpRelayMagic, 4);
+    packet[4] = kUdpRelayData;
+    packet[5] = kUdpRelayRoleDevice;
+    packet[6] = (uint8_t)code_len;
+    memcpy(packet + 7, g_device_code, code_len);
+    memcpy(packet + 7 + code_len, data, len);
+    sendto(g_punch_udp_fd, packet, 7 + code_len + len, 0,
+           (struct sockaddr *)&g_punch_stun_addr, sizeof(g_punch_stun_addr));
+}
+
 void punch_start(const char *peer_ip, uint16_t peer_port) {
     // Reset any previous punch attempt
     if (g_punch_udp_fd >= 0) {
@@ -1233,6 +1526,7 @@ void punch_start(const char *peer_ip, uint16_t peer_port) {
     }
     g_punch_state = PUNCH_IDLE;
     g_punch_dap_active = false;
+    g_udp_relay_active = false;
 
     // Save peer's public address (from TCP pairing)
     g_punch_peer_addr.sin_family = AF_INET;
@@ -1341,18 +1635,46 @@ void punch_poll() {
         // Keepalive every 3s
         if ((now - g_punch_last_send_ms) >= 3000) {
             g_punch_last_send_ms = now;
-            sendto(g_punch_udp_fd, "KA", 2, 0,
-                   (struct sockaddr *)&g_punch_direct_addr, sizeof(g_punch_direct_addr));
+            if (g_udp_relay_active) {
+                punch_send_udp_relay_register();
+            } else {
+                sendto(g_punch_udp_fd, "KA", 2, 0,
+                       (struct sockaddr *)&g_punch_direct_addr, sizeof(g_punch_direct_addr));
+            }
         }
     }
 
     // Check for incoming UDP
     struct sockaddr_in from = {};
     socklen_t from_len = sizeof(from);
-    uint8_t buf[kBufSize + 1];  // must hold full DAP commands
-    int n = recvfrom(g_punch_udp_fd, buf, sizeof(buf) - 1, 0,
+    uint8_t buf[kBufSize + 16];  // relay header + full V2 DAP command
+    int n = recvfrom(g_punch_udp_fd, buf, sizeof(buf), 0,
                      (struct sockaddr *)&from, &from_len);
     if (n <= 0) return;
+
+    // Server-assisted UDP relay: ["DLR2", type, payload...]
+    if (n >= 5 && memcmp(buf, kUdpRelayMagic, 4) == 0) {
+        if (buf[4] == kUdpRelayAck) {
+            if (!g_udp_relay_active) {
+                ESP_LOGW(kTag, "Punch: server UDP DAP relay active");
+            }
+            g_udp_relay_active = true;
+            g_punch_dap_active = true;
+            g_punch_state = PUNCH_SUCCESS;
+            g_punch_last_send_ms = now;
+        } else if (buf[4] == kUdpRelayData && g_udp_relay_active && n >= 7) {
+            const uint8_t *framed = buf + 5;
+            int framed_len = n - 5;
+            uint8_t channel = framed[0];
+            if (channel == kWsChannelDap) {
+                enqueue_dap_command(framed + 1, framed_len - 1, true, false, 0);
+            } else if (channel == kWsChannelDapV2 && framed_len >= 6) {
+                uint32_t sequence = read_u32_le(framed + 1);
+                enqueue_dap_command(framed + 5, framed_len - 5, true, true, sequence);
+            }
+        }
+        return;
+    }
 
     // Check if this is a STUN response (from relay server)
     if (g_punch_state == PUNCH_STUN_PROBING && n >= 3 &&
@@ -1366,7 +1688,26 @@ void punch_poll() {
         ext_ip[ip_len] = '\0';
         ESP_LOGW(kTag, "Punch: STUN response - external %s:%u", ext_ip, g_punch_my_ext_port);
 
-        // Send our EXTERNAL UDP port to peer via relay
+        // Register the same NAT mapping for server-assisted UDP relay.
+        punch_send_udp_relay_register();
+
+        // Send LAN IP + local UDP port FIRST so peer has it before processing external port
+        // Format: [channel, cmd, ip_len, ip..., local_port_hi, local_port_lo]
+        uint8_t lan_len = (uint8_t)strlen(g_ip_str);
+        if (lan_len > 0 && lan_len < 16) {
+            struct sockaddr_in bound = {};
+            socklen_t blen = sizeof(bound);
+            getsockname(g_punch_udp_fd, (struct sockaddr *)&bound, &blen);
+            uint16_t local_port = ntohs(bound.sin_port);
+            uint8_t lan_msg[2 + 1 + 16 + 2] = { kWsChannelPunch, kPunchMyLanIp, lan_len };
+            memcpy(lan_msg + 3, g_ip_str, lan_len);
+            lan_msg[3 + lan_len] = (uint8_t)(local_port >> 8);
+            lan_msg[3 + lan_len + 1] = (uint8_t)(local_port & 0xFF);
+            relay_send(lan_msg, 3 + lan_len + 2);
+            ESP_LOGI(kTag, "Punch: sent LAN info %s:%u to peer", g_ip_str, local_port);
+        }
+
+        // Then send our EXTERNAL UDP port to peer via relay
         uint8_t msg[4] = { kWsChannelPunch, kPunchMyPort,
                             (uint8_t)(g_punch_my_ext_port >> 8),
                             (uint8_t)(g_punch_my_ext_port & 0xFF) };
@@ -1387,6 +1728,7 @@ void punch_poll() {
     if (g_punch_state != PUNCH_SUCCESS &&
         n == (int)strlen(kPunchMagic) && memcmp(buf, kPunchMagic, n) == 0) {
         g_punch_state = PUNCH_SUCCESS;
+        g_udp_relay_active = false;
         g_punch_direct_addr = from;
 
         char ip[16];
@@ -1407,6 +1749,7 @@ void punch_poll() {
     if (n == (int)strlen(kPunchAck) && memcmp(buf, kPunchAck, n) == 0) {
         if (g_punch_state != PUNCH_SUCCESS) {
             g_punch_state = PUNCH_SUCCESS;
+            g_udp_relay_active = false;
             g_punch_direct_addr = from;
             char ip[16];
             inet_ntoa_r(from.sin_addr, ip, sizeof(ip));
@@ -1420,16 +1763,11 @@ void punch_poll() {
     // Direct UDP DAP command (after punch success)
     if (g_punch_dap_active && n >= 2) {
         uint8_t channel = buf[0];
-        if (channel == kWsChannelDap && n - 1 <= (int)kBufSize && g_dap_cmd_queue) {
-            DapCmdMsg *msg = new(std::nothrow) DapCmdMsg();
-            if (msg) {
-                memcpy(msg->data, buf + 1, n - 1);
-                msg->len = n - 1;
-                msg->from_udp = true;
-                if (xQueueSend(g_dap_cmd_queue, &msg, 0) != pdTRUE) {
-                    delete msg;
-                }
-            }
+        if (channel == kWsChannelDap) {
+            enqueue_dap_command(buf + 1, n - 1, true, false, 0);
+        } else if (channel == kWsChannelDapV2 && n >= 6) {
+            uint32_t sequence = read_u32_le(buf + 1);
+            enqueue_dap_command(buf + 5, n - 5, true, true, sequence);
         }
     }
 }
@@ -1441,8 +1779,12 @@ void punch_send_dap_response(const uint8_t *data, size_t len) {
     framed[0] = kWsChannelDap;
     if (len > kBufSize) len = kBufSize;
     memcpy(framed + 1, data, len);
-    sendto(g_punch_udp_fd, framed, len + 1, 0,
-           (struct sockaddr *)&g_punch_direct_addr, sizeof(g_punch_direct_addr));
+    if (g_udp_relay_active) {
+        punch_send_udp_relay_data(framed, len + 1);
+    } else {
+        sendto(g_punch_udp_fd, framed, len + 1, 0,
+               (struct sockaddr *)&g_punch_direct_addr, sizeof(g_punch_direct_addr));
+    }
 }
 
 void tcp_relay_start() {

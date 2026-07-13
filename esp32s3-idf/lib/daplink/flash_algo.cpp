@@ -637,18 +637,10 @@ esp_err_t program_target(const SelectionResult &selection,
     return ESP_ERR_NOT_SUPPORTED;
 }
 
-esp_err_t program_with_flm(const char *flm_path,
-                           const target_probe::TargetInfo &target,
-                           const std::vector<hex_parser::Segment> &segments,
-                           uint32_t ram_base, uint32_t ram_size)
+static esp_err_t program_with_parsed_flm(const flm_parser::ParsedFlm &flm,
+                                         const std::vector<hex_parser::Segment> &segments,
+                                         uint32_t ram_base, uint32_t ram_size)
 {
-    ESP_LOGI(kTag, "FLM programming: %s segments=%u", flm_path, (unsigned)segments.size());
-
-    // Parse FLM file
-    flm_parser::ParsedFlm flm;
-    std::string parse_error;
-    ESP_RETURN_ON_ERROR(flm_parser::parse_file(flm_path, flm, parse_error), kTag, "FLM parse: %s", parse_error.c_str());
-
     // Set up AP access and upload algorithm
     target_exec::RamLayout layout;
     ESP_RETURN_ON_ERROR(target_exec::setup(flm, ram_base, ram_size, layout), kTag, "setup failed");
@@ -749,6 +741,38 @@ esp_err_t program_with_flm(const char *flm_path,
 
     ESP_LOGI(kTag, "FLM programming complete");
     return ESP_OK;
+}
+
+esp_err_t program_with_flm(const char *flm_path,
+                           const target_probe::TargetInfo &target,
+                           const std::vector<hex_parser::Segment> &segments,
+                           uint32_t ram_base, uint32_t ram_size)
+{
+    (void)target;
+    ESP_LOGI(kTag, "FLM programming: %s segments=%u", flm_path, (unsigned)segments.size());
+
+    flm_parser::ParsedFlm flm;
+    std::string parse_error;
+    ESP_RETURN_ON_ERROR(flm_parser::parse_file(flm_path, flm, parse_error), kTag, "FLM parse: %s", parse_error.c_str());
+
+    return program_with_parsed_flm(flm, segments, ram_base, ram_size);
+}
+
+esp_err_t program_with_flm_blob(const uint8_t *flm_data, size_t flm_size,
+                                const target_probe::TargetInfo &target,
+                                const std::vector<hex_parser::Segment> &segments,
+                                uint32_t ram_base, uint32_t ram_size)
+{
+    (void)target;
+    ESP_LOGI(kTag, "FLM blob programming: %u bytes, segments=%u",
+             (unsigned)flm_size, (unsigned)segments.size());
+
+    flm_parser::ParsedFlm flm;
+    std::string parse_error;
+    ESP_RETURN_ON_ERROR(flm_parser::parse_buffer(flm_data, flm_size, flm, parse_error),
+                        kTag, "FLM parse: %s", parse_error.c_str());
+
+    return program_with_parsed_flm(flm, segments, ram_base, ram_size);
 }
 
 } // namespace flash_algo

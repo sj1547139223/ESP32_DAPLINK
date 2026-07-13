@@ -6,6 +6,8 @@ DAPLink Tool — 集成 PC 端工具
 
 import asyncio
 import configparser
+import ipaddress
+import socket
 import ctypes
 import ctypes.wintypes
 import glob
@@ -307,6 +309,7 @@ EL_DAP_VERSION = 0x00000001
 DEFAULT_DAP_PORT = 3240
 DEFAULT_SERIAL_PORT = 3241
 DEFAULT_RTT_PORT = 3242
+DEFAULT_CTRL_PORT = 3243   # local control server (CLI flash trigger)
 DEFAULT_RELAY_PORT = 7000
 
 WS_CHANNEL_DAP = 0x00
@@ -314,16 +317,43 @@ WS_CHANNEL_SERIAL = 0x01
 WS_CHANNEL_RTT = 0x02
 WS_CHANNEL_FLASH = 0x03
 WS_CHANNEL_PUNCH = 0x04
+WS_CHANNEL_DAP_V2 = 0x05
+DAP_TRANSPORT_OK = 0x00
+DAP_TRANSPORT_BUSY = 0x01
+DAP_TRANSPORT_HAS_TIMING = 0x80
+MAX_PREDICTED_DAP_WINDOW = 4
+MAX_DAP_PIPELINE = 4
+# Poll prefetch: when Keil repeats the exact same Transfer back-to-back (a
+# status poll loop), keep one speculative copy in flight to hide the RTT.
+DAP_POLL_PREFETCH = True
 
 PUNCH_MY_PORT = 0x01
 PUNCH_DIRECT = 0x02
+PUNCH_MY_LAN_IP = 0x03
 PUNCH_MAGIC = b"DAPLINK_PUNCH"
 PUNCH_ACK = b"DAPLINK_PUNCH_ACK"
 STUN_PORT = 7002
+UDP_RELAY_MAGIC = b"DLR2"
+UDP_RELAY_REGISTER = 0x00
+UDP_RELAY_DATA = 0x01
+UDP_RELAY_ACK = 0x02
+UDP_RELAY_ROLE_CLIENT = 0x02
 
 FLASH_CMD_START = 0x01
 FLASH_CMD_DATA = 0x02
 FLASH_CMD_FINISH = 0x03
+FLASH_CMD_ALGO_START = 0x04  # [cmd, ram_base_le(4), ram_size_le(4), total_len_le(4)]
+FLASH_CMD_ALGO_DATA = 0x05   # [cmd, flm_bytes...]
+FLASH_CMD_ALGO_END = 0x06    # [cmd]
+
+# Session-only flash algorithm selection (not persisted). When "path" is set,
+# every remote flash pushes this FLM to the ESP32 so it programs with the
+# user-chosen algorithm instead of built-in chip identification.
+FLASH_ALGO_SESSION = {
+    "path": "",
+    "ram_base": 0x20000000,
+    "ram_size": 0x4000,
+}
 
 FLASH_STATUS_OK = 0x00
 FLASH_STATUS_ERROR = 0x01
@@ -807,6 +837,10 @@ class BridgeEngine:
         self._pending_serial = asyncio.Queue()
         self._pending_rtt = asyncio.Queue()
         self._pending_flash = asyncio.Queue()
+        self._pending_dap_by_seq = {}
+        self._predicted_dap = {}
+        self._next_dap_seq = 1
+        self._dap_timing_samples = []
         # NAT hole punch state
         self._punch_udp_transport = None
         self._punch_udp_protocol = None
@@ -816,11 +850,18 @@ class BridgeEngine:
         self._punch_success = False
         self._punch_dap_active = False
         self._punch_direct_addr = None  # (ip, port) of peer after successful punch
+        self._udp_relay_active = False
+        self._udp_relay_addr = None
+        self._udp_relay_keepalive_task = None
+        self._relay_code = ""
+        self._punch_peer_lan_ip = None  # peer's LAN IP for subnet comparison
+        self._punch_peer_lan_port = 0   # peer's local UDP port for LAN-direct punch
         # DAP_Info response cache (saves round-trips for repeated queries)
         self._dap_info_cache = {}
-        # Pipeline depth: number of fire-and-forget commands whose responses
-        # should be silently discarded when they arrive
-        self._pipeline_depth = 0
+        # Poll prefetch state (speculative repeat of identical Transfer polls)
+        self._spec_read_cmd = None
+        self._spec_read_task = None
+        self._last_el_cmd = None
         # For direct mode
         self._direct_reader = None
         self._direct_writer = None
@@ -844,6 +885,10 @@ class BridgeEngine:
         # Recreate asyncio Queues for the new event loop
         self._pending_dap = asyncio.Queue()
         self._pending_flash = asyncio.Queue()
+        self._pending_dap_by_seq = {}
+        self._predicted_dap = {}
+        self._next_dap_seq = 1
+        self._dap_timing_samples = []
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(
             target=self._run_loop,
@@ -899,6 +944,113 @@ class BridgeEngine:
         except Exception:
             pass
 
+    def _allocate_dap_sequence(self):
+        seq = self._next_dap_seq
+        self._next_dap_seq = (seq + 1) & 0xFFFFFFFF
+        if self._next_dap_seq == 0:
+            self._next_dap_seq = 1
+        return seq
+
+    @staticmethod
+    def _build_dap_v2_frame(sequence: int, data: bytes):
+        return bytes([WS_CHANNEL_DAP_V2]) + struct.pack('<I', sequence) + data
+
+    def _dispatch_dap_v2(self, payload: bytes):
+        """Match a V2 DAP response by sequence instead of FIFO position."""
+        if len(payload) < 5:
+            self.log("⚠ DAP V2响应过短")
+            return
+        sequence = struct.unpack_from('<I', payload, 0)[0]
+        transport_status = payload[4]
+        device_us = None
+        if transport_status & DAP_TRANSPORT_HAS_TIMING:
+            if len(payload) < 9:
+                self.log("⚠ DAP V2 timing响应过短")
+                return
+            transport_status &= ~DAP_TRANSPORT_HAS_TIMING
+            device_us = struct.unpack_from('<I', payload, 5)[0]
+            dap_response = payload[9:]
+        else:
+            dap_response = payload[5:]
+
+        predicted = self._predicted_dap.pop(sequence, None)
+        if predicted is not None:
+            if transport_status != DAP_TRANSPORT_OK:
+                self.log(f"⚠ 预测命令 seq={sequence} 被设备拒绝: status={transport_status}")
+            elif dap_response != predicted:
+                self.log(f"⚠ 预测命令 seq={sequence} 实际响应不一致")
+            return
+
+        future = self._pending_dap_by_seq.pop(sequence, None)
+        if future is not None and not future.done():
+            future.set_result((transport_status, dap_response, device_us))
+        else:
+            self.log(f"⚠ 收到未知或过期DAP响应 seq={sequence}")
+
+    def _fail_all_dap_requests(self):
+        for future in self._pending_dap_by_seq.values():
+            if not future.done():
+                future.set_result(None)
+        self._pending_dap_by_seq.clear()
+        self._predicted_dap.clear()
+        self._discard_speculation()
+        self._last_el_cmd = None
+
+    def _discard_speculation(self):
+        # An in-flight speculative poll (if any) completes in the background;
+        # its response is matched by sequence and simply dropped.
+        self._spec_read_task = None
+        self._spec_read_cmd = None
+
+    def _record_dap_timing(self, total_ms, device_us):
+        if device_us is None:
+            return
+        device_ms = device_us / 1000.0
+        transport_ms = max(0.0, total_ms - device_ms)
+        self._dap_timing_samples.append((total_ms, device_ms, transport_ms))
+        if len(self._dap_timing_samples) < 50:
+            return
+        total = sorted(x[0] for x in self._dap_timing_samples)
+        device = sorted(x[1] for x in self._dap_timing_samples)
+        transport = sorted(x[2] for x in self._dap_timing_samples)
+        mid = len(total) // 2
+        self.log("DAP分段统计(50条): "
+                 f"总={total[mid]:.1f}ms 板端={device[mid]:.1f}ms "
+                 f"传输/排队={transport[mid]:.1f}ms")
+        self._dap_timing_samples.clear()
+
+    @staticmethod
+    def _transport_error_response(data: bytes):
+        """Build a CMSIS-DAP FAULT response when the firmware queue is busy."""
+        if not data:
+            return None
+        cmd = data[0]
+        if cmd == 0x05:
+            return bytes([0x05, 0x00, 0x04])
+        if cmd == 0x06:
+            return bytes([0x06, 0x00, 0x00, 0x04])
+        if cmd == 0x7F and len(data) >= 2:
+            count = data[1]
+            parts = [bytes([0x7F, count])]
+            pos = 2
+            for _ in range(count):
+                cmd_len = BridgeEngine._sub_cmd_length(data, pos)
+                if cmd_len <= 0:
+                    return bytes([0x7F, 0x00])
+                sub_cmd = data[pos]
+                sub_data = data[pos:pos + cmd_len]
+                if sub_cmd == 0x05:
+                    parts.append(bytes([0x05, 0x00, 0x04]))
+                elif sub_cmd == 0x06:
+                    parts.append(bytes([0x06, 0x00, 0x00, 0x04]))
+                else:
+                    predicted = BridgeEngine._predict_dap_response(sub_cmd, sub_data)
+                    parts.append(predicted if predicted is not None
+                                 else bytes([sub_cmd, 0xFF]))
+                pos += cmd_len
+            return b''.join(parts)
+        return bytes([cmd, 0xFF])
+
     async def _send_serial(self, data: bytes):
         try:
             if self._mode == "relay" and self._paired:
@@ -916,12 +1068,14 @@ class BridgeEngine:
             pass
 
     def remote_flash(self, hex_path: str, log_callback=None):
-        """Start remote flash in bridge thread. log_callback(msg) for progress."""
+        """Start remote flash in bridge thread. log_callback(msg) for progress.
+        Returns a concurrent Future resolving to True on success, or None if
+        the bridge is not running."""
         if not self._loop or not self._running:
             if log_callback:
                 log_callback("桥接未运行")
-            return
-        asyncio.run_coroutine_threadsafe(
+            return None
+        return asyncio.run_coroutine_threadsafe(
             self._remote_flash(hex_path, log_callback), self._loop)
 
     async def _remote_flash(self, hex_path: str, log_cb):
@@ -936,14 +1090,14 @@ class BridgeEngine:
 
         if not self._paired:
             log("远程烧录: 设备未连接")
-            return
+            return False
 
         # Parse hex file
         try:
             segments = parse_intel_hex(hex_path)
         except Exception as e:
             log(f"远程烧录: 解析 HEX 失败: {e}")
-            return
+            return False
 
         total_bytes = sum(len(s[1]) for s in segments)
         log(f"远程烧录: {len(segments)} 段, 共 {total_bytes} 字节")
@@ -957,28 +1111,84 @@ class BridgeEngine:
         resp = await self._wait_flash_resp(10)
         if not resp or resp[0] != FLASH_STATUS_OK:
             log(f"远程烧录: 启动失败: {self._flash_resp_msg(resp)}")
-            return
+            return False
         log("远程烧录: 设备就绪")
 
-        # Step 2: Send DATA segments in chunks
+        # Step 1.5: Push user-selected flash algorithm (FLM) if configured
+        algo_path = FLASH_ALGO_SESSION.get("path") or ""
+        if algo_path:
+            if not os.path.isfile(algo_path):
+                log(f"远程烧录: 下载算法文件不存在: {algo_path}")
+                return False
+            try:
+                with open(algo_path, 'rb') as fp:
+                    flm_data = fp.read()
+            except Exception as e:
+                log(f"远程烧录: 读取下载算法失败: {e}")
+                return False
+            if len(flm_data) < 4 or flm_data[:4] != b'\x7fELF':
+                log("远程烧录: 下载算法不是有效的 FLM (ELF) 文件")
+                return False
+            ram_base = int(FLASH_ALGO_SESSION.get("ram_base") or 0x20000000)
+            ram_size = int(FLASH_ALGO_SESSION.get("ram_size") or 0x4000)
+            log(f"远程烧录: 下发算法 {os.path.basename(algo_path)} "
+                f"({len(flm_data)} 字节, RAM 0x{ram_base:08X}/{ram_size})")
+
+            msg = bytes([WS_CHANNEL_FLASH, FLASH_CMD_ALGO_START])
+            msg += struct.pack('<III', ram_base, ram_size, len(flm_data))
+            await self._relay_send(msg)
+            resp = await self._wait_flash_resp(10)
+            if not resp or resp[0] != FLASH_STATUS_OK:
+                log(f"远程烧录: 算法下发启动失败: {self._flash_resp_msg(resp)}")
+                return False
+
+            algo_chunk = 1024
+            algo_window = 8
+            algo_pending = 0
+            algo_chunks = [flm_data[i:i + algo_chunk] for i in range(0, len(flm_data), algo_chunk)]
+            for i, chunk in enumerate(algo_chunks):
+                await self._relay_send(bytes([WS_CHANNEL_FLASH, FLASH_CMD_ALGO_DATA]) + chunk)
+                algo_pending += 1
+                if algo_pending >= algo_window or i == len(algo_chunks) - 1:
+                    for _ in range(algo_pending):
+                        resp = await self._wait_flash_resp(10)
+                        if not resp or resp[0] != FLASH_STATUS_OK:
+                            log(f"远程烧录: 算法传输失败: {self._flash_resp_msg(resp)}")
+                            return False
+                    algo_pending = 0
+
+            await self._relay_send(bytes([WS_CHANNEL_FLASH, FLASH_CMD_ALGO_END]))
+            resp = await self._wait_flash_resp(10)
+            if not resp or resp[0] != FLASH_STATUS_OK:
+                log(f"远程烧录: 算法下发失败: {self._flash_resp_msg(resp)}")
+                return False
+            log("远程烧录: 算法下发完成")
+
+        # Step 2: Send DATA segments in windowed chunks (pipelined ACKs so a
+        # high-RTT relay link costs ~1 RTT per window instead of per chunk)
         chunk_size = 1024  # 1KB per WS message
-        sent = 0
+        window = 8
+        chunks = []
         for addr, data in segments:
-            offset = 0
-            while offset < len(data):
-                chunk = data[offset:offset + chunk_size]
-                cur_addr = addr + offset
-                # [channel, cmd, addr_le(4), data...]
-                msg = bytes([WS_CHANNEL_FLASH, FLASH_CMD_DATA])
-                msg += struct.pack('<I', cur_addr) + chunk
-                await self._relay_send(msg)
-                resp = await self._wait_flash_resp(10)
-                if not resp or resp[0] != FLASH_STATUS_OK:
-                    log(f"远程烧录: 传输失败 @0x{cur_addr:08X}: {self._flash_resp_msg(resp)}")
-                    return
-                sent += len(chunk)
-                offset += chunk_size
-            log(f"远程烧录: 已传输 {sent}/{total_bytes} 字节")
+            for offset in range(0, len(data), chunk_size):
+                chunks.append((addr + offset, data[offset:offset + chunk_size]))
+        sent = 0
+        pending = []
+        for i, (cur_addr, chunk) in enumerate(chunks):
+            # [channel, cmd, addr_le(4), data...]
+            msg = bytes([WS_CHANNEL_FLASH, FLASH_CMD_DATA])
+            msg += struct.pack('<I', cur_addr) + chunk
+            await self._relay_send(msg)
+            pending.append(cur_addr)
+            sent += len(chunk)
+            if len(pending) >= window or i == len(chunks) - 1:
+                for ack_addr in pending:
+                    resp = await self._wait_flash_resp(10)
+                    if not resp or resp[0] != FLASH_STATUS_OK:
+                        log(f"远程烧录: 传输失败 @0x{ack_addr:08X}: {self._flash_resp_msg(resp)}")
+                        return False
+                pending.clear()
+                log(f"远程烧录: 已传输 {sent}/{total_bytes} 字节")
 
         # Step 3: Send FINISH
         log("远程烧录: 数据传输完成, 开始编程...")
@@ -989,16 +1199,16 @@ class BridgeEngine:
             resp = await self._wait_flash_resp(60)
             if not resp:
                 log("远程烧录: 编程超时")
-                return
+                return False
             msg = self._flash_resp_msg(resp)
             if resp[0] == FLASH_STATUS_PROGRESS:
                 log(f"远程烧录: {msg}")
             elif resp[0] == FLASH_STATUS_OK:
                 log(f"远程烧录: 成功! {msg}")
-                return
+                return True
             elif resp[0] == FLASH_STATUS_ERROR:
                 log(f"远程烧录: 失败: {msg}")
-                return
+                return False
 
     async def _wait_flash_resp(self, timeout: float):
         try:
@@ -1176,10 +1386,9 @@ class BridgeEngine:
                         ch = msg[0]
                         payload = msg[1:]
                         if ch == WS_CHANNEL_DAP:
-                            if self._pipeline_depth > 0:
-                                self._pipeline_depth -= 1
-                            else:
-                                await self._pending_dap.put(payload)
+                            await self._pending_dap.put(payload)
+                        elif ch == WS_CHANNEL_DAP_V2:
+                            self._dispatch_dap_v2(payload)
                         elif ch == WS_CHANNEL_SERIAL:
                             self._serial_rx_q.put(payload)
                         elif ch == WS_CHANNEL_RTT:
@@ -1187,10 +1396,7 @@ class BridgeEngine:
                         elif ch == WS_CHANNEL_FLASH:
                             await self._pending_flash.put(payload)
                     else:
-                        if self._pipeline_depth > 0:
-                            self._pipeline_depth -= 1
-                        else:
-                            await self._pending_dap.put(msg)
+                        await self._pending_dap.put(msg)
                 elif isinstance(msg, str):
                     d = json.loads(msg)
                     if d.get("type") == "device_disconnected":
@@ -1207,9 +1413,9 @@ class BridgeEngine:
 
     def _on_device_disconnect(self):
         """Clean up state when device disconnects from relay."""
-        self._pipeline_depth = 0
         self._dap_info_cache.clear()
         self._punch_dap_active = False
+        self._fail_all_dap_requests()
         # Wake up any blocked _forward_dap_cmd by putting sentinel
         try:
             self._pending_dap.put_nowait(None)
@@ -1218,8 +1424,8 @@ class BridgeEngine:
 
     def _on_device_reconnect(self):
         """Reset state when device reconnects to relay."""
-        self._pipeline_depth = 0
         self._dap_info_cache.clear()
+        self._fail_all_dap_requests()
         # Drain any stale items from pending queue
         while not self._pending_dap.empty():
             try:
@@ -1250,8 +1456,12 @@ class BridgeEngine:
             return
 
         handshake_done = False
+        rx_buffer = bytearray()
+        inflight = []
+        response_tail = asyncio.get_running_loop().create_future()
+        response_tail.set_result(True)
         self._dap_info_cache.clear()
-        self._pipeline_depth = 0
+        self._fail_all_dap_requests()
 
         while not self._pending_dap.empty():
             self._pending_dap.get_nowait()
@@ -1264,69 +1474,102 @@ class BridgeEngine:
                     continue
                 if not data:
                     break
+                rx_buffer.extend(data)
 
-                if not handshake_done:
-                    endian = parse_el_handshake(data)
-                    if endian:
+                while rx_buffer:
+                    if not handshake_done:
+                        if len(rx_buffer) < 12:
+                            break
+                        handshake = bytes(rx_buffer[:12])
+                        endian = parse_el_handshake(handshake)
+                        if not endian:
+                            raise ValueError("无效的elaphureLink握手")
+                        del rx_buffer[:12]
                         writer.write(build_el_handshake_response(endian))
                         await writer.drain()
                         handshake_done = True
                         self.log("  握手完成")
                         continue
-                    break
 
-                cmd = data[0] if data else 0xFF
+                    command_len = self._dap_command_length(rx_buffer)
+                    if command_len is None:
+                        break
+                    command = bytes(rx_buffer[:command_len])
+                    del rx_buffer[:command_len]
+                    if len(inflight) >= MAX_DAP_PIPELINE:
+                        if not await inflight.pop(0):
+                            return
+                    response_done = asyncio.get_running_loop().create_future()
+                    task = asyncio.create_task(self._process_el_command(
+                        command, writer, response_tail, response_done))
+                    inflight.append(task)
+                    response_tail = response_done
 
-                # 1) DAP_Info (0x00): cache after first query
-                if cmd == 0x00 and len(data) >= 2:
-                    info_id = data[1]
-                    if info_id in self._dap_info_cache:
-                        writer.write(self._dap_info_cache[info_id])
-                        await writer.drain()
-                        continue
-
-                # 2) DAP_HostStatus (0x01): safe to predict (no side-effect)
-                if cmd == 0x01:
-                    writer.write(bytes([0x01, 0x00]))
-                    await writer.drain()
-                    continue
-
-                # 3) Fire-and-forget for relay path only (NOT UDP punch):
-                #    Commands whose responses are fully predictable are sent to
-                #    ESP32 in background; predicted response returned immediately.
-                #    The relay's TCP+g_dap_cmd_queue guarantee FIFO ordering, so
-                #    _pipeline_depth safely discards each response.
-                #    UDP path excluded: packet loss corrupts _pipeline_depth counter.
-                if not self._punch_dap_active:
-                    if cmd == 0x7F:
-                        predicted = self._predict_execute_cmd_response(data)
-                    else:
-                        predicted = self._predict_dap_response(cmd, data)
-                    if predicted is not None:
-                        self._send_dap_to_esp32(data)
-                        self._pipeline_depth += 1
-                        writer.write(predicted)
-                        await writer.drain()
-                        continue
-
-                # 4) All other commands: forward to ESP32 and wait for response.
-                resp = await self._forward_dap_cmd(data)
-                if resp is None:
-                    break
-
-                # Cache DAP_Info response
-                if cmd == 0x00 and len(data) >= 2:
-                    self._dap_info_cache[data[1]] = resp
-
-                writer.write(resp)
-                await writer.drain()
+            for task in inflight:
+                if not await task:
+                    return
         except (ConnectionResetError, BrokenPipeError):
             pass
         except Exception as e:
             self.log(f"  错误: {e}")
         finally:
+            for task in inflight:
+                if not task.done():
+                    task.cancel()
             self.log(f"elaphureLink 断开: {addr}")
             writer.close()
+
+    async def _process_el_command(self, data: bytes, writer,
+                                  previous_response=None, response_done=None):
+        """Process exactly one reassembled elaphureLink DAP command."""
+        cmd = data[0] if data else 0xFF
+        prev_cmd = self._last_el_cmd
+        self._last_el_cmd = data
+
+        async def write_ordered(response):
+            if previous_response is not None:
+                predecessor_ok = await previous_response
+                if not predecessor_ok:
+                    return False
+            writer.write(response)
+            await writer.drain()
+            if response_done is not None and not response_done.done():
+                response_done.set_result(True)
+            return True
+
+        try:
+            if cmd == 0x00 and len(data) >= 2:
+                info_id = data[1]
+                if info_id == 0xFE:
+                    response = bytes([0x00, 0x01, MAX_DAP_PIPELINE])
+                    self._dap_info_cache[info_id] = response
+                    return await write_ordered(response)
+                if info_id in self._dap_info_cache:
+                    return await write_ordered(self._dap_info_cache[info_id])
+
+            # HostStatus has no hardware side effect and does not need forwarding.
+            if cmd == 0x01:
+                return await write_ordered(bytes([0x01, 0x00]))
+
+            predicted = None
+            if not self._punch_dap_active:
+                predicted = (self._predict_execute_cmd_response(data) if cmd == 0x7F
+                             else self._predict_dap_response(cmd, data))
+            if (predicted is not None and
+                    len(self._predicted_dap) < MAX_PREDICTED_DAP_WINDOW):
+                self._discard_speculation()
+                self._send_dap_to_esp32(data, predicted)
+                return await write_ordered(predicted)
+
+            resp = await self._forward_dap_cmd_spec(data, prev_cmd)
+            if resp is None:
+                return False
+            if cmd == 0x00 and len(data) >= 2:
+                self._dap_info_cache[data[1]] = resp
+            return await write_ordered(resp)
+        finally:
+            if response_done is not None and not response_done.done():
+                response_done.set_result(False)
 
     @staticmethod
     def _predict_dap_response(cmd, data):
@@ -1394,9 +1637,9 @@ class BridgeEngine:
 
     @staticmethod
     def _sub_cmd_length(buf: bytes, offset: int) -> int:  # noqa: C901
-        """Return byte-length of one CMSIS-DAP sub-command (for ExecuteCmd parsing)."""
+        """Return command length; 0 means incomplete and -1 means unknown."""
         if offset >= len(buf):
-            return -1
+            return 0
         cmd = buf[offset]
         remaining = len(buf) - offset
         FIXED = {
@@ -1404,28 +1647,55 @@ class BridgeEngine:
             0x08: 6, 0x09: 3, 0x0A: 1, 0x10: 7, 0x11: 5, 0x13: 2,
         }
         if cmd in FIXED:
-            return FIXED[cmd] if remaining >= FIXED[cmd] else -1
+            return FIXED[cmd] if remaining >= FIXED[cmd] else 0
         if cmd == 0x12:  # DAP_SWJ_Sequence
-            if remaining < 2: return -1
+            if remaining < 2: return 0
             bits = buf[offset + 1]
             data_bytes = (bits == 0 and 32 or (bits + 7) // 8)
             total = 2 + data_bytes
-            return total if remaining >= total else -1
+            return total if remaining >= total else 0
         if cmd == 0x05:  # DAP_Transfer
-            if remaining < 3: return -1
+            if remaining < 3: return 0
             count = buf[offset + 2]; pos = offset + 3
             for _ in range(count):
-                if pos >= len(buf): return -1
+                if pos >= len(buf): return 0
                 req = buf[pos]; pos += 1
-                if (req & 0x02) == 0 or (req & 0x20) != 0:  # write or MatchMask
+                # Writes carry a value. ValueMatch (bit 4) and MatchMask
+                # (bit 5) also carry one 32-bit request value.
+                if (req & 0x02) == 0 or (req & 0x30) != 0:
+                    if pos + 4 > len(buf): return 0
                     pos += 4
             return pos - offset
         if cmd == 0x06:  # DAP_TransferBlock
-            if remaining < 5: return -1
+            if remaining < 5: return 0
             count = buf[offset + 2] | (buf[offset + 3] << 8)
             req = buf[offset + 4]
-            return 5 if (req & 0x02) != 0 else 5 + count * 4
+            total = 5 if (req & 0x02) != 0 else 5 + count * 4
+            return total if remaining >= total else 0
         return -1
+
+    @staticmethod
+    def _dap_command_length(buf: bytes):
+        """Find one complete command in a TCP byte stream."""
+        if not buf:
+            return None
+        if buf[0] != 0x7F:
+            length = BridgeEngine._sub_cmd_length(buf, 0)
+            if length == 0:
+                return None
+            return 1 if length < 0 else length
+
+        if len(buf) < 2:
+            return None
+        offset = 2
+        for _ in range(buf[1]):
+            length = BridgeEngine._sub_cmd_length(buf, offset)
+            if length == 0:
+                return None
+            if length < 0:
+                return 1
+            offset += length
+        return offset
 
     @staticmethod
     def _predict_execute_cmd_response(data: bytes):
@@ -1450,48 +1720,91 @@ class BridgeEngine:
             offset += cmd_len
         return b''.join(parts)
 
-    def _send_dap_to_esp32(self, data):
-        """Send DAP command to ESP32 fire-and-forget (response discarded via _pipeline_depth)."""
-        if self._punch_dap_active:
-            self._send_dap_via_udp(data)
-        else:
-            # Schedule async relay send
-            asyncio.ensure_future(self._relay_send(bytes([WS_CHANNEL_DAP]) + data))
+    def _send_dap_to_esp32(self, data, predicted):
+        """Send a predicted command and retain its sequence for validation."""
+        sequence = self._allocate_dap_sequence()
+        self._predicted_dap[sequence] = predicted
+        frame = self._build_dap_v2_frame(sequence, data)
+        asyncio.ensure_future(self._relay_send(frame))
+
+    async def _forward_dap_cmd_spec(self, data, prev_cmd):
+        """Forward with poll prefetching.
+
+        A Transfer command that arrives byte-identical at least twice in a row
+        is a status poll loop. From then on one speculative copy of it is kept
+        in flight: each poll is answered by the previously prefetched response
+        while the next one is already on the wire, hiding the network RTT.
+        Any different command discards the speculation."""
+        task = self._spec_read_task
+        if task is not None:
+            if data == self._spec_read_cmd:
+                self._spec_read_task = None
+                resp = await task
+                if resp is not None:
+                    self._spec_read_task = asyncio.create_task(
+                        self._forward_dap_cmd(data))
+                    return resp
+            self._discard_speculation()
+
+        resp = await self._forward_dap_cmd(data)
+        if (DAP_POLL_PREFETCH and resp is not None and data and
+                data[0] == 0x05 and prev_cmd == data and
+                self._spec_read_task is None and not self._punch_dap_active):
+            self._spec_read_cmd = data
+            self._spec_read_task = asyncio.create_task(
+                self._forward_dap_cmd(data))
+        return resp
 
     async def _forward_dap_cmd(self, data):
-        """Send DAP command to ESP32 and wait for response. Returns bytes or None."""
+        """Send a sequenced DAP command and wait for its matching response."""
         if not self._paired:
             return None
+
+        async def send_and_wait(use_udp, timeout):
+            started = time.monotonic()
+            sequence = self._allocate_dap_sequence()
+            future = asyncio.get_running_loop().create_future()
+            self._pending_dap_by_seq[sequence] = future
+            frame = self._build_dap_v2_frame(sequence, data)
+            if use_udp and not self._send_dap_via_udp(frame):
+                self._pending_dap_by_seq.pop(sequence, None)
+                future.cancel()
+                return "udp_send_failed", None
+            if not use_udp:
+                await self._relay_send(frame)
+            try:
+                result = await asyncio.wait_for(future, timeout=timeout)
+                if result is not None:
+                    self._record_dap_timing(
+                        (time.monotonic() - started) * 1000.0, result[2])
+                return "ok", result
+            except asyncio.TimeoutError:
+                return "timeout", None
+            finally:
+                self._pending_dap_by_seq.pop(sequence, None)
+
         if self._punch_dap_active:
-            sent = self._send_dap_via_udp(data)
-            if not sent:
-                self.log("  ⚠ UDP发送失败, 回退中继")
-                await self._relay_send(bytes([WS_CHANNEL_DAP]) + data)
-        else:
-            await self._relay_send(bytes([WS_CHANNEL_DAP]) + data)
-        try:
-            timeout = 2.0 if self._punch_dap_active else 30.0
-            resp = await asyncio.wait_for(self._pending_dap.get(), timeout=timeout)
-            if resp is None:
-                return None
-            return resp
-        except asyncio.TimeoutError:
-            if self._punch_dap_active:
-                self.log("  ⚠ UDP响应超时, 禁用直连")
-                self._punch_dap_active = False
-                await self._relay_send(bytes([WS_CHANNEL_DAP]) + data)
-                try:
-                    resp = await asyncio.wait_for(
-                        self._pending_dap.get(), timeout=30.0)
-                    if resp is None:
-                        return None
-                    return resp
-                except asyncio.TimeoutError:
-                    self.log("  ⚠ 响应超时 (30s)")
+            outcome, result = await send_and_wait(True, 0.5)
+            if outcome == "ok":
+                if result is None:
                     return None
-            else:
-                self.log("  ⚠ 响应超时 (30s)")
-                return None
+                status, response, _device_us = result
+                if status == DAP_TRANSPORT_OK:
+                    return response
+                self.log(f"  DAP queue busy (status={status})")
+                return self._transport_error_response(data)
+            self.log("  UDP DAP timeout/send failure; falling back to relay")
+            self._punch_dap_active = False
+
+        outcome, result = await send_and_wait(False, 30.0)
+        if outcome != "ok" or result is None:
+            self.log("  DAP response timeout (30s)")
+            return None
+        status, response, _device_us = result
+        if status != DAP_TRANSPORT_OK:
+            self.log(f"  DAP queue busy (status={status})")
+            return self._transport_error_response(data)
+        return response
 
     async def _handle_serial_client(self, reader, writer):
         addr = writer.get_extra_info("peername")
@@ -1570,6 +1883,7 @@ class BridgeEngine:
         code = code.upper().strip()
         relay_host = relay_host.strip()
         self._relay_host = relay_host  # Store for STUN probe
+        self._relay_code = code
 
         if not relay_host:
             self.log("错误: 请输入中继服务器地址")
@@ -1679,6 +1993,8 @@ class BridgeEngine:
                 self._punch_udp_transport = None
             self._punch_success = False
             self._punch_dap_active = False
+            self._udp_relay_active = False
+            self._udp_relay_addr = None
             if self._tcp_writer:
                 self._tcp_writer.close()
                 self._tcp_writer = None
@@ -1754,10 +2070,9 @@ class BridgeEngine:
                     ch = body[0]
                     payload = body[1:]
                     if ch == WS_CHANNEL_DAP:
-                        if self._pipeline_depth > 0:
-                            self._pipeline_depth -= 1
-                        else:
-                            await self._pending_dap.put(payload)
+                        await self._pending_dap.put(payload)
+                    elif ch == WS_CHANNEL_DAP_V2:
+                        self._dispatch_dap_v2(payload)
                     elif ch == WS_CHANNEL_SERIAL:
                         self._serial_rx_q.put(payload)
                     elif ch == WS_CHANNEL_RTT:
@@ -1767,10 +2082,7 @@ class BridgeEngine:
                     elif ch == WS_CHANNEL_PUNCH:
                         self._handle_punch_msg(payload)
                 elif len(body) == 1:
-                    if self._pipeline_depth > 0:
-                        self._pipeline_depth -= 1
-                    else:
-                        await self._pending_dap.put(body)
+                    await self._pending_dap.put(body)
         except (ConnectionResetError, BrokenPipeError, OSError) as e:
             self.log(f"✗ TCP中继断开: {e}")
             self._paired = False
@@ -1792,14 +2104,39 @@ class BridgeEngine:
         """Handle punch control message from ESP32 via relay."""
         if len(payload) < 1:
             return
+        if payload[0] == PUNCH_MY_LAN_IP and len(payload) >= 3:
+            ip_len = payload[1]
+            if ip_len > 0 and len(payload) >= 2 + ip_len:
+                self._punch_peer_lan_ip = bytes(payload[2:2+ip_len]).decode('ascii', errors='replace')
+                # Parse local UDP port if present (appended after IP)
+                if len(payload) >= 2 + ip_len + 2:
+                    self._punch_peer_lan_port = (payload[2 + ip_len] << 8) | payload[2 + ip_len + 1]
+                    self.log(f"NAT穿透: 设备内网 {self._punch_peer_lan_ip}:{self._punch_peer_lan_port}")
+                else:
+                    self._punch_peer_lan_port = 0
+                    self.log(f"NAT穿透: 设备内网 IP = {self._punch_peer_lan_ip}")
+                # Re-evaluate: if punch was skipped due to unknown LAN IP, retry now
+                my_ext_ip = getattr(self, '_punch_my_ext_ip', '')
+                if (my_ext_ip and my_ext_ip == self._punch_peer_ip and
+                        not self._punch_success and not self._punch_dap_active and
+                        self._punch_peer_udp_port and
+                        getattr(self, '_punch_my_ext_port', 0) > 0):
+                    if not self._is_same_lan_subnet():
+                        self.log("NAT穿透: 重新评估 → 不同子网, 补启打洞")
+                        if self._loop:
+                            asyncio.ensure_future(self._punch_start_sending(), loop=self._loop)
+            return
         if payload[0] == PUNCH_MY_PORT and len(payload) >= 3:
             self._punch_peer_udp_port = (payload[1] << 8) | payload[2]
             self.log(f"NAT穿透: 设备外部 UDP 端口 = {self._punch_peer_udp_port}")
-            # Skip punch if LAN hairpin detected (peer has same external IP as us)
+            # Skip punch only if truly same subnet (same external IP + same LAN subnet)
             my_ext_ip = getattr(self, '_punch_my_ext_ip', '')
             if my_ext_ip and my_ext_ip == self._punch_peer_ip:
-                self.log("NAT穿透: 同网段 (NAT回流), 不启动打洞")
-                return
+                if self._is_same_lan_subnet():
+                    self.log("NAT穿透: 同路由器同子网 (NAT回流), 不启动打洞")
+                    return
+                else:
+                    self.log("NAT穿透: 同公网IP但不同子网, 继续打洞")
             # Start punch if we already have our own external port from STUN
             if (self._loop and self._punch_peer_ip and
                     self._punch_peer_udp_port and
@@ -1809,12 +2146,42 @@ class BridgeEngine:
             self.log("NAT穿透: 设备已切换到直连模式")
             self._punch_dap_active = True
 
+    def _is_same_lan_subnet(self, prefix_len=24):
+        """Check if PC and device are on the same LAN subnet.
+        Returns True only if both LAN IPs are known and share the same /prefix_len network.
+        If device LAN IP is unknown (old firmware), returns True (conservative, assume hairpin)."""
+        peer_lan = self._punch_peer_lan_ip
+        if not peer_lan:
+            return True  # Unknown → conservative fallback (old firmware without LAN IP report)
+        try:
+            # Get PC's local IP by connecting to relay server
+            relay_host = getattr(self, '_relay_host', '')
+            if relay_host:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    s.connect((relay_host, 1))
+                    my_lan_ip = s.getsockname()[0]
+                finally:
+                    s.close()
+            else:
+                my_lan_ip = socket.gethostbyname(socket.gethostname())
+            my_net = ipaddress.ip_network(f"{my_lan_ip}/{prefix_len}", strict=False)
+            peer_net = ipaddress.ip_network(f"{peer_lan}/{prefix_len}", strict=False)
+            same = my_net == peer_net
+            self.log(f"NAT穿透: 子网比较 PC={my_lan_ip} 设备={peer_lan} /{prefix_len} → {'相同' if same else '不同'}")
+            return same
+        except Exception as e:
+            self.log(f"NAT穿透: 子网检测异常: {e}, 保守跳过")
+            return True
+
     async def _punch_init(self, peer_ip, peer_port):
         """Initialize UDP hole punch after TCP pairing. Uses STUN to discover external port."""
         self._punch_peer_ip = peer_ip
         self._punch_peer_port = peer_port
         self._punch_success = False
         self._punch_dap_active = False
+        self._udp_relay_active = False
+        self._udp_relay_addr = None
 
         relay_host = getattr(self, '_relay_host', '')
         if not relay_host:
@@ -1831,6 +2198,33 @@ class BridgeEngine:
 
             def datagram_received(self, data, addr):
                 b = self.bridge
+                # Server-assisted UDP relay: ["DLR2", type, payload...]
+                if len(data) >= 5 and data[:4] == UDP_RELAY_MAGIC:
+                    relay_type = data[4]
+                    if relay_type == UDP_RELAY_ACK:
+                        first_ack = not b._udp_relay_active
+                        b._udp_relay_active = True
+                        b._udp_relay_addr = addr
+                        if first_ack:
+                            b.log(f"UDP DAP relay ready: {addr[0]}:{addr[1]} (TCP preferred)")
+                            if (b._udp_relay_keepalive_task is None or
+                                    b._udp_relay_keepalive_task.done()):
+                                b._udp_relay_keepalive_task = asyncio.ensure_future(
+                                    b._udp_relay_keepalive())
+                    elif relay_type == UDP_RELAY_DATA and b._udp_relay_active:
+                        framed = data[5:]
+                        if len(framed) >= 2:
+                            channel = framed[0]
+                            payload = framed[1:]
+                            if channel == WS_CHANNEL_DAP:
+                                try:
+                                    b._pending_dap.put_nowait(payload)
+                                except asyncio.QueueFull:
+                                    pass
+                            elif channel == WS_CHANNEL_DAP_V2:
+                                b._dispatch_dap_v2(payload)
+                    return
+
                 # STUN response: [port_hi, port_lo, ip_ascii...]
                 if not self.stun_event.is_set() and len(data) >= 3:
                     self.ext_port = (data[0] << 8) | data[1]
@@ -1843,6 +2237,7 @@ class BridgeEngine:
 
                 if data == PUNCH_MAGIC and not b._punch_success:
                     b._punch_success = True
+                    b._udp_relay_active = False
                     b._punch_direct_addr = addr
                     b.log(f"NAT穿透: 成功! 直连地址: {addr[0]}:{addr[1]}")
                     if b._punch_udp_transport:
@@ -1852,6 +2247,7 @@ class BridgeEngine:
                     b._punch_dap_active = True
                 elif data == PUNCH_ACK and not b._punch_success:
                     b._punch_success = True
+                    b._udp_relay_active = False
                     b._punch_direct_addr = addr
                     b.log(f"NAT穿透: ACK收到! 直连地址: {addr[0]}:{addr[1]}")
                     b._punch_dap_active = True
@@ -1860,12 +2256,11 @@ class BridgeEngine:
                     payload = data[1:]
                     if ch == WS_CHANNEL_DAP:
                         try:
-                            if b._pipeline_depth > 0:
-                                b._pipeline_depth -= 1
-                            else:
-                                b._pending_dap.put_nowait(payload)
+                            b._pending_dap.put_nowait(payload)
                         except asyncio.QueueFull:
                             pass
+                    elif ch == WS_CHANNEL_DAP_V2:
+                        b._dispatch_dap_v2(payload)
 
             def error_received(self, exc):
                 pass
@@ -1893,6 +2288,13 @@ class BridgeEngine:
                 self.log("NAT穿透: STUN 无响应")
                 return
 
+            # Register this same socket for server-assisted UDP relay. It remains
+            # available when direct NAT traversal cannot be established.
+            self._udp_relay_addr = stun_addr
+            relay_reg = self._build_udp_relay_packet(UDP_RELAY_REGISTER)
+            if relay_reg:
+                transport.sendto(relay_reg, stun_addr)
+
             # Send our EXTERNAL UDP port to peer via relay (directly, not via callback)
             ext_port = protocol.ext_port
             await self._relay_send(bytes([
@@ -1900,14 +2302,14 @@ class BridgeEngine:
                 (ext_port >> 8) & 0xFF, ext_port & 0xFF]))
             self.log(f"NAT穿透: 已发送外部端口 {ext_port} 给设备")
 
-            # LAN hairpin detection: if our external IP equals peer's IP,
-            # both devices are behind the same NAT. UDP punch requires hairpin
-            # which is unreliable on many routers. Use relay instead — it's
-            # more reliable and fire-and-forget applies, giving ~17s vs ~28s.
+            # LAN hairpin detection: skip punch only if same external IP AND same LAN subnet
             my_ext_ip = getattr(self, '_punch_my_ext_ip', '')
             if my_ext_ip and my_ext_ip == self._punch_peer_ip:
-                self.log("NAT穿透: 同网段检测 (NAT回流), 跳过打洞, 使用中继")
-                return
+                if self._is_same_lan_subnet():
+                    self.log("NAT穿透: 同路由器同子网 (NAT回流), 跳过打洞, 使用中继")
+                    return
+                else:
+                    self.log("NAT穿透: 同公网IP但不同子网, 尝试打洞")
 
             # If peer's port is already known, start punching in background
             if self._punch_peer_udp_port:
@@ -1919,12 +2321,22 @@ class BridgeEngine:
     async def _punch_start_sending(self):
         """Send punch packets to peer's UDP port.
         Also tries adjacent ports (±5) to handle symmetric NAT where the
-        peer's actual external port for our direction may differ from STUN port."""
+        peer's actual external port for our direction may differ from STUN port.
+        When same public IP + different subnet, also tries device's LAN IP directly."""
         if not self._punch_udp_transport or not self._punch_peer_ip:
             return
 
         base_port = self._punch_peer_udp_port
-        self.log(f"NAT穿透: 开始打洞 → {self._punch_peer_ip}:{base_port} (扫描±5端口)")
+        # Detect if we should also try LAN-direct (same public IP, different subnet)
+        lan_ip = self._punch_peer_lan_ip
+        lan_port = self._punch_peer_lan_port
+        my_ext_ip = getattr(self, '_punch_my_ext_ip', '')
+        try_lan = (lan_ip and lan_port and my_ext_ip and
+                   my_ext_ip == self._punch_peer_ip and not self._is_same_lan_subnet())
+        if try_lan:
+            self.log(f"NAT穿透: 开始打洞 → 外网 {self._punch_peer_ip}:{base_port} + 内网 {lan_ip}:{lan_port}")
+        else:
+            self.log(f"NAT穿透: 开始打洞 → {self._punch_peer_ip}:{base_port} (扫描±5端口)")
 
         for i in range(20):  # 20 * 200ms = 4s (faster fail vs 50*200ms=10s)
             if not self._running or self._punch_success:
@@ -1938,13 +2350,22 @@ class BridgeEngine:
                             PUNCH_MAGIC, (self._punch_peer_ip, port))
                     except Exception:
                         pass
+            # Also try device's LAN IP directly (works if upstream routes between subnets)
+            if try_lan:
+                try:
+                    self._punch_udp_transport.sendto(PUNCH_MAGIC, (lan_ip, lan_port))
+                except Exception:
+                    pass
             await asyncio.sleep(0.2)
 
         if self._punch_success:
             self.log("NAT穿透: 直连 DAP 通道已激活")
             asyncio.ensure_future(self._punch_keepalive())
         else:
-            self.log("NAT穿透: 超时, 继续使用中继")
+            if self._udp_relay_active:
+                self.log("NAT直连打洞超时；服务器中继仍可用，继续使用可靠TCP")
+            else:
+                self.log("NAT直连打洞超时；继续使用TCP中继")
 
     async def _punch_keepalive(self):
         """Send periodic UDP keepalive to prevent NAT mapping expiry."""
@@ -1957,12 +2378,43 @@ class BridgeEngine:
                 break
             await asyncio.sleep(15)
 
-    def _send_dap_via_udp(self, data: bytes):
-        """Send DAP command directly via UDP (non-async, used from handle_el_client)."""
-        if self._punch_udp_transport and self._punch_direct_addr:
+    def _build_udp_relay_packet(self, packet_type: int, payload: bytes = b""):
+        code = getattr(self, '_relay_code', '').encode('ascii', errors='ignore')
+        if not code or len(code) > 16:
+            return None
+        return (UDP_RELAY_MAGIC +
+                bytes([packet_type, UDP_RELAY_ROLE_CLIENT, len(code)]) +
+                code + payload)
+
+    async def _udp_relay_keepalive(self):
+        """Refresh the server-side UDP endpoint mapping."""
+        while (self._running and self._paired and self._udp_relay_active and
+               self._punch_udp_transport and self._udp_relay_addr):
+            packet = self._build_udp_relay_packet(UDP_RELAY_REGISTER)
+            if not packet:
+                break
             try:
-                msg = bytes([WS_CHANNEL_DAP]) + data
-                self._punch_udp_transport.sendto(msg, self._punch_direct_addr)
+                self._punch_udp_transport.sendto(packet, self._udp_relay_addr)
+            except Exception:
+                break
+            await asyncio.sleep(10)
+
+    def _send_dap_via_udp(self, data: bytes):
+        """Send an already channel-framed DAP command via UDP."""
+        if not self._punch_udp_transport:
+            return False
+        if self._punch_success and self._punch_direct_addr:
+            try:
+                self._punch_udp_transport.sendto(data, self._punch_direct_addr)
+                return True
+            except Exception:
+                return False
+        if self._udp_relay_active and self._udp_relay_addr:
+            packet = self._build_udp_relay_packet(UDP_RELAY_DATA, data)
+            if not packet:
+                return False
+            try:
+                self._punch_udp_transport.sendto(packet, self._udp_relay_addr)
                 return True
             except Exception:
                 return False
@@ -1978,19 +2430,40 @@ class BridgeEngine:
             esp_ip = parts[0]
             esp_port = int(parts[1])
 
-        self.log(f"直连 ESP32: {esp_ip}:{esp_port}")
-        try:
-            self._direct_reader, self._direct_writer = await asyncio.open_connection(
-                esp_ip, esp_port)
-        except Exception as e:
-            self.log(f"连接失败: {e}")
+        while self._running:
+            self.log(f"直连 ESP32: {esp_ip}:{esp_port}")
+            try:
+                self._direct_reader, self._direct_writer = await asyncio.wait_for(
+                    asyncio.open_connection(esp_ip, esp_port), timeout=5.0)
+            except asyncio.TimeoutError:
+                self.log(f"连接超时: {esp_ip}:{esp_port} (5秒无响应)")
+                if not self._running:
+                    return
+                self.log("3秒后重试...")
+                for _ in range(30):
+                    if not self._running:
+                        return
+                    await asyncio.sleep(0.1)
+                continue
+            except Exception as e:
+                self.log(f"连接失败: {e}")
+                if not self._running:
+                    return
+                self.log("3秒后重试...")
+                for _ in range(30):
+                    if not self._running:
+                        return
+                    await asyncio.sleep(0.1)
+                continue
+            break  # connected successfully
+        if not self._running:
             return
 
         # elaphureLink handshake with ESP32
         handshake = struct.pack(">III", EL_IDENTIFIER, EL_CMD_HANDSHAKE, EL_DAP_VERSION)
         self._direct_writer.write(handshake)
         await self._direct_writer.drain()
-        resp = await asyncio.wait_for(self._direct_reader.read(12), timeout=5.0)
+        resp = await asyncio.wait_for(self._direct_reader.readexactly(12), timeout=5.0)
         if len(resp) != 12:
             self.log("ESP32 握手失败")
             return
@@ -2015,11 +2488,11 @@ class BridgeEngine:
             self.log("直连已停止")
 
     async def _handle_direct_el_client(self, reader, writer):
-        """Proxy elaphureLink client ↔ ESP32 direct TCP."""
+        """Proxy complete, reassembled DAP commands to the direct ESP32 link."""
         addr = writer.get_extra_info("peername")
-        self.log(f"elaphureLink 已连接: {addr}")
+        self.log(f"elaphureLink connected: {addr}")
         handshake_done = False
-
+        rx_buffer = bytearray()
         try:
             while self._running and self._paired:
                 try:
@@ -2028,32 +2501,42 @@ class BridgeEngine:
                     continue
                 if not data:
                     break
+                rx_buffer.extend(data)
 
-                if not handshake_done:
-                    endian = parse_el_handshake(data)
-                    if endian:
+                while rx_buffer:
+                    if not handshake_done:
+                        if len(rx_buffer) < 12:
+                            break
+                        endian = parse_el_handshake(bytes(rx_buffer[:12]))
+                        if not endian:
+                            raise ValueError("invalid elaphureLink handshake")
+                        del rx_buffer[:12]
                         writer.write(build_el_handshake_response(endian))
                         await writer.drain()
                         handshake_done = True
-                        self.log("  握手完成")
+                        self.log("  handshake complete")
                         continue
-                    break
 
-                # Forward to ESP32
-                self._direct_writer.write(data)
-                await self._direct_writer.drain()
-                resp = await asyncio.wait_for(self._direct_reader.read(4096), timeout=5.0)
-                if resp:
-                    writer.write(resp)
+                    command_len = self._dap_command_length(rx_buffer)
+                    if command_len is None:
+                        break
+                    command = bytes(rx_buffer[:command_len])
+                    del rx_buffer[:command_len]
+
+                    self._direct_writer.write(command)
+                    await self._direct_writer.drain()
+                    response = await asyncio.wait_for(
+                        self._direct_reader.read(4096), timeout=5.0)
+                    if not response:
+                        return
+                    writer.write(response)
                     await writer.drain()
-                else:
-                    break
         except (ConnectionResetError, BrokenPipeError):
             pass
-        except Exception as e:
-            self.log(f"  错误: {e}")
+        except Exception as exc:
+            self.log(f"  direct DAP error: {exc}")
         finally:
-            self.log(f"elaphureLink 断开: {addr}")
+            self.log(f"elaphureLink disconnected: {addr}")
             writer.close()
 
 
@@ -2518,6 +3001,142 @@ class _ChartWindow(tk.Toplevel):
 
 # ─── GUI ──────────────────────────────────────────────────────────────────────
 
+class FlashControlServer(threading.Thread):
+    """Local control server: lets `DAPLinkTool.exe --flash file.hex` (e.g. a
+    Keil After-Build step) trigger a remote flash through the running GUI's
+    bridge. Line protocol on 127.0.0.1:3243 — request `FLASH <path>`,
+    streamed `LOG <msg>` lines, terminated by `OK` or `ERR <msg>`."""
+
+    def __init__(self, engine_getter, log_queue, port=DEFAULT_CTRL_PORT):
+        super().__init__(daemon=True)
+        self._engine_getter = engine_getter  # App recreates BridgeEngine on
+        self._log_q = log_queue              # each start, so resolve lazily
+        self._port = port
+
+    def run(self):
+        try:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", self._port))
+            srv.listen(2)
+        except OSError as e:
+            self._log_q.put(f"⚠ 控制端口 {self._port} 占用, CLI 烧录不可用: {e}")
+            return
+        while True:
+            try:
+                conn, _ = srv.accept()
+                threading.Thread(target=self._serve_client, args=(conn,),
+                                 daemon=True).start()
+            except Exception:
+                break
+
+    def _serve_client(self, conn):
+        try:
+            conn.settimeout(10)
+            buf = b""
+            while b"\n" not in buf:
+                part = conn.recv(1024)
+                if not part:
+                    return
+                buf += part
+            line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+
+            def send(text):
+                try:
+                    conn.sendall((text + "\n").encode("utf-8"))
+                except Exception:
+                    pass
+
+            if not line.upper().startswith("FLASH "):
+                send("ERR 未知命令")
+                return
+            hex_path = line[6:].strip().strip('"')
+            if not os.path.isfile(hex_path):
+                send(f"ERR 文件不存在: {hex_path}")
+                return
+            engine = self._engine_getter()
+            if not engine.is_running:
+                send("ERR 桥接未运行, 请先在 GUI 中启动桥接")
+                return
+            fut = engine.remote_flash(
+                hex_path, log_callback=lambda m: send("LOG " + m))
+            if fut is None:
+                send("ERR 桥接未运行")
+                return
+            ok = fut.result(timeout=600)
+            send("OK" if ok else "ERR 烧录失败, 详见日志")
+        except Exception as e:
+            try:
+                conn.sendall(f"ERR {e}\n".encode("utf-8"))
+            except Exception:
+                pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _attach_parent_console():
+    """Attach a --windowed exe to the parent console so CLI output is visible
+    (e.g. inside the Keil build window)."""
+    if os.name != "nt":
+        return
+    try:
+        if ctypes.windll.kernel32.AttachConsole(-1):
+            sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace")
+            sys.stderr = sys.stdout
+    except Exception:
+        pass
+
+
+def flash_cli(hex_path: str, port: int = DEFAULT_CTRL_PORT) -> int:
+    """Trigger a remote flash via the running GUI instance. Returns exit code."""
+    _attach_parent_console()
+    hex_path = os.path.abspath(hex_path)
+
+    def out(msg):
+        try:
+            print(msg, flush=True)
+        except Exception:
+            pass
+
+    if not os.path.isfile(hex_path):
+        out(f"[flash] 文件不存在: {hex_path}")
+        return 1
+    try:
+        conn = socket.create_connection(("127.0.0.1", port), timeout=5)
+    except OSError:
+        out(f"[flash] 无法连接 127.0.0.1:{port} — 请先运行 DAPLinkTool 并启动桥接")
+        return 1
+    try:
+        conn.sendall(("FLASH " + hex_path + "\n").encode("utf-8"))
+        conn.settimeout(600)
+        buf = b""
+        while True:
+            part = conn.recv(4096)
+            if not part:
+                out("[flash] 连接中断")
+                return 1
+            buf += part
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                text = line.decode("utf-8", errors="replace")
+                if text.startswith("LOG "):
+                    out("[flash] " + text[4:])
+                elif text == "OK":
+                    out("[flash] 烧录成功")
+                    return 0
+                elif text.startswith("ERR"):
+                    out("[flash] " + text)
+                    return 1
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -2539,6 +3158,9 @@ class App(tk.Tk):
         self.bridge_engine = BridgeEngine(self._log_q, self._bridge_serial_q, self._rtt_rx_q)
         self._el_proc = None    # subprocess.Popen or None
         self._el_proxy = None   # ElProxy instance or None
+
+        # Local control server for CLI-triggered remote flash (Keil After-Build)
+        FlashControlServer(lambda: self.bridge_engine, self._log_q).start()
 
         self._build_ui()
         self._poll_queues()
@@ -3910,6 +4532,35 @@ class App(tk.Tk):
         self._bridge_status = ttk.Label(btn_f, text="未连接", foreground="gray")
         self._bridge_status.pack(side=tk.LEFT, padx=12)
 
+        # Flash algorithm selection (session-only, pushed with every remote flash)
+        algo_f = ttk.LabelFrame(f, text="下载算法 (FLM, 单次会话有效, 不保存)")
+        algo_f.pack(fill=tk.X, padx=8, pady=4)
+
+        ttk.Label(algo_f, text="FLM:").grid(row=0, column=0, padx=4, pady=2, sticky=tk.E)
+        self._flash_algo_path_var = tk.StringVar(value="")
+        ttk.Entry(algo_f, textvariable=self._flash_algo_path_var, width=48).grid(
+            row=0, column=1, columnspan=3, padx=4, pady=2, sticky=tk.EW)
+        ttk.Button(algo_f, text="浏览", command=self._browse_flash_algo).grid(
+            row=0, column=4, padx=4, pady=2)
+        ttk.Button(algo_f, text="清除", command=self._clear_flash_algo).grid(
+            row=0, column=5, padx=4, pady=2)
+
+        ttk.Label(algo_f, text="RAM基址:").grid(row=1, column=0, padx=4, pady=2, sticky=tk.E)
+        self._flash_algo_ram_base_var = tk.StringVar(value="0x20000000")
+        ttk.Entry(algo_f, textvariable=self._flash_algo_ram_base_var, width=12).grid(
+            row=1, column=1, padx=4, pady=2, sticky=tk.W)
+        ttk.Label(algo_f, text="RAM大小:").grid(row=1, column=2, padx=4, pady=2, sticky=tk.E)
+        self._flash_algo_ram_size_var = tk.StringVar(value="0x4000")
+        ttk.Entry(algo_f, textvariable=self._flash_algo_ram_size_var, width=12).grid(
+            row=1, column=3, padx=4, pady=2, sticky=tk.W)
+        ttk.Label(algo_f, text="(目标SRAM基址/大小, 需容纳算法代码+栈+页缓冲)",
+                  foreground="gray").grid(row=1, column=4, columnspan=2, padx=4, pady=2, sticky=tk.W)
+        algo_f.columnconfigure(1, weight=1)
+
+        for var in (self._flash_algo_path_var, self._flash_algo_ram_base_var,
+                    self._flash_algo_ram_size_var):
+            var.trace_add("write", lambda *_: self._apply_flash_algo())
+
         # elaphureLink integration
         el_f = ttk.LabelFrame(f, text="elaphureLink / Keil 透传")
         el_f.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
@@ -4008,6 +4659,33 @@ class App(tk.Tk):
         )
         if path:
             self._el_path_var.set(path)
+
+    def _browse_flash_algo(self):
+        path = filedialog.askopenfilename(
+            title="选择下载算法 (FLM)",
+            filetypes=[("Keil Flash Algorithm", "*.FLM *.flm"), ("All Files", "*.*")],
+        )
+        if path:
+            self._flash_algo_path_var.set(path)
+
+    def _clear_flash_algo(self):
+        self._flash_algo_path_var.set("")
+
+    def _apply_flash_algo(self):
+        """Sync GUI algorithm selection into the session config used by all
+        flash paths (GUI button and Keil After-Build via control port)."""
+        path = self._flash_algo_path_var.get().strip()
+        try:
+            ram_base = int(self._flash_algo_ram_base_var.get().strip() or "0x20000000", 0)
+        except ValueError:
+            ram_base = 0x20000000
+        try:
+            ram_size = int(self._flash_algo_ram_size_var.get().strip() or "0x4000", 0)
+        except ValueError:
+            ram_size = 0x4000
+        FLASH_ALGO_SESSION["path"] = path
+        FLASH_ALGO_SESSION["ram_base"] = ram_base
+        FLASH_ALGO_SESSION["ram_size"] = ram_size
 
     def _remote_flash(self):
         """Open file dialog and start remote flash."""
@@ -4451,6 +5129,13 @@ class App(tk.Tk):
 
 
 def main():
+    if "--flash" in sys.argv:
+        idx = sys.argv.index("--flash")
+        if idx + 1 >= len(sys.argv):
+            _attach_parent_console()
+            print("用法: DAPLinkTool --flash <hex文件>", flush=True)
+            sys.exit(1)
+        sys.exit(flash_cli(sys.argv[idx + 1]))
     app = App()
     app.mainloop()
 
