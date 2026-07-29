@@ -52,9 +52,11 @@ int main()
                                     algorithm_digest, cache_hit) || !cache_hit)
         return fail("ALGO cache hit", transport);
     std::vector<std::array<uint8_t, 32>> algorithms{algorithm_digest};
+    bool image_cache_hit = false;
     if (!transport.begin(session, start, static_cast<uint32_t>(image.size()), crc,
-                         0x07, 8000000, algorithms))
-        return fail("FLASH_BEGIN", transport);
+                         0x07, 8000000, algorithms, sha, image_cache_hit) ||
+        image_cache_hit)
+        return fail("FLASH_BEGIN cache miss", transport);
     for (uint32_t offset = 0; offset < image.size();) {
         const size_t amount = std::min<size_t>(1024, image.size() - offset);
         if (!transport.data(session, offset, image.data() + offset, amount))
@@ -68,6 +70,19 @@ int main()
         std::fputs("FAIL: flash completion fields\n", stderr);
         return 1;
     }
-    std::puts("PASS: C++ FLM upload/cache + FLASH_BEGIN/DATA/END -> mock flash service");
+
+    // The second identical transaction reuses the probe-side image and sends
+    // no FLASH_DATA chunks.
+    const uint32_t cached_session = session + 1;
+    image_cache_hit = false;
+    if (!transport.begin(cached_session, start, static_cast<uint32_t>(image.size()), crc,
+                         0x07, 8000000, algorithms, sha, image_cache_hit) ||
+        !image_cache_hit)
+        return fail("FLASH_BEGIN image cache hit", transport);
+    result = {};
+    if (!transport.end(cached_session, crc, sha, result) ||
+        result.state != 2 || result.sha256 != sha)
+        return fail("FLASH_END cached image", transport);
+    std::puts("PASS: C++ FLM/image cache + FLASH_BEGIN/DATA/END -> mock flash service");
     return 0;
 }

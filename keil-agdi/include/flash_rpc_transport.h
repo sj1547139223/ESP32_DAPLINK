@@ -60,8 +60,10 @@ public:
                           std::array<uint8_t, 32> &digest, bool &cache_hit);
     bool begin(uint32_t session, uint32_t start, uint32_t total,
                uint32_t image_crc32, uint32_t flags,
-               uint32_t clock_hz = 0,
-               const std::vector<std::array<uint8_t, 32>> &algorithms = {});
+               uint32_t clock_hz,
+               const std::vector<std::array<uint8_t, 32>> &algorithms,
+               const std::array<uint8_t, 32> &image_sha256,
+               bool &image_cache_hit);
     bool data(uint32_t session, uint32_t offset, const uint8_t *bytes,
               size_t length);
     bool end(uint32_t session, uint32_t image_crc32,

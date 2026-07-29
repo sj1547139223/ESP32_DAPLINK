@@ -725,13 +725,26 @@ bool upload_flash_image(FLASHPARM &flash)
           static_cast<unsigned long>(session), static_cast<unsigned long>(flash.start),
           static_cast<unsigned long>(total), static_cast<unsigned long>(crc),
           static_cast<unsigned long>(phase_flags));
+    bool image_cache_hit = false;
     if (!g_flash_transport.begin(session, flash.start, total, crc,
-                                 phase_flags, clock_hz, algorithms)) {
+                                 phase_flags, clock_hz, algorithms, sha,
+                                 image_cache_hit)) {
         trace("FLASH_BEGIN failed error=%s", g_flash_transport.last_error().c_str());
         return false;
     }
 
-    for (uint32_t offset = 0; offset < total;) {
+    static char image_cache_label[] = "Image unchanged - cached:";
+    static char image_cache_status[] = "Image unchanged; transfer skipped";
+    if (image_cache_hit) {
+        flash.ActSize = static_cast<uint32_t>((uint64_t(total) * 35) / 100);
+        keil_progress.restart(image_cache_label);
+        keil_progress.set(100);
+        keil_status_message(image_cache_status);
+        trace("FLASH_IMAGE_CACHE result=HIT start=0x%08lX bytes=%lu",
+              static_cast<unsigned long>(flash.start), static_cast<unsigned long>(total));
+    }
+
+    for (uint32_t offset = image_cache_hit ? total : 0; offset < total;) {
         if (flash.Stop) {
             g_flash_transport.abort(session);
             trace("FLASH_ABORT session=%lu offset=%lu Stop=1",

@@ -144,13 +144,26 @@ struct FlashTransaction {
     uint32_t expected_crc32 = 0;
     uint32_t phase_flags = 0;
     uint32_t clock_hz = 0;
+    bool has_expected_sha256 = false;
+    bool cache_reused = false;
+    std::array<uint8_t, 32> expected_sha256{};
     std::vector<std::array<uint8_t, 32>> algorithms;
+    std::vector<uint8_t> image;
+};
+
+struct CachedFlashImage {
+    bool valid = false;
+    uint32_t start = 0;
+    uint32_t total = 0;
+    uint32_t crc32 = 0;
+    std::array<uint8_t, 32> sha256{};
     std::vector<uint8_t> image;
 };
 
 std::vector<CachedAlgorithm> g_cache;
 PendingAlgorithm g_pending;
 FlashTransaction g_flash;
+CachedFlashImage g_image_cache;
 
 CachedAlgorithm *find_algorithm(const std::array<uint8_t, 32> &digest)
 {
@@ -434,6 +447,18 @@ bool handle_algorithm_end(uint32_t sequence, uint8_t command,
     return true;
 }
 
+void preserve_flash_image_cache(const std::array<uint8_t, 32> &digest)
+{
+    if (g_flash.image.size() != g_flash.total) return;
+    g_image_cache = {};
+    g_image_cache.valid = true;
+    g_image_cache.start = g_flash.start;
+    g_image_cache.total = g_flash.total;
+    g_image_cache.crc32 = g_flash.expected_crc32;
+    g_image_cache.sha256 = digest;
+    g_image_cache.image = std::move(g_flash.image);
+}
+
 bool handle_flash_begin(uint32_t sequence, uint8_t command,
                         const uint8_t *payload, size_t size,
                         std::vector<uint8_t> &response)
@@ -447,7 +472,10 @@ bool handle_flash_begin(uint32_t sequence, uint8_t command,
     const uint32_t flags = read32(payload + 16);
     const uint32_t clock_hz = read32(payload + 20);
     const uint32_t algorithm_count = read32(payload + 24);
-    if (!algorithm_count || size != 28 + size_t(algorithm_count) * kDigestSize ||
+    const size_t algorithm_bytes = size_t(algorithm_count) * kDigestSize;
+    const size_t legacy_size = 28 + algorithm_bytes;
+    const bool has_image_digest = size == legacy_size + kDigestSize;
+    if (!algorithm_count || (size != legacy_size && !has_image_digest) ||
         !total || total > kMaxImageSize || uint64_t(start) + total > 0x100000000ull)
         return error_response(response, sequence, command, kStatusInvalid, "FLASH_BEGIN metadata");
     if (g_flash.state == kStateReceiving)
@@ -462,6 +490,15 @@ bool handle_flash_begin(uint32_t sequence, uint8_t command,
     if (!ranges_cover_image(algorithms, start, total))
         return error_response(response, sequence, command, kStatusAlgorithm, "algorithm range gap");
 
+    std::array<uint8_t, 32> image_digest{};
+    if (has_image_digest)
+        memcpy(image_digest.data(), payload + legacy_size, image_digest.size());
+    const bool image_cache_hit = has_image_digest && g_image_cache.valid &&
+        g_image_cache.start == start && g_image_cache.total == total &&
+        g_image_cache.crc32 == expected_crc && g_image_cache.sha256 == image_digest &&
+        g_image_cache.image.size() == total;
+    if (!image_cache_hit) g_image_cache = {};
+
     g_flash = {};
     g_flash.state = kStateReceiving;
     g_flash.session = session;
@@ -470,15 +507,20 @@ bool handle_flash_begin(uint32_t sequence, uint8_t command,
     g_flash.expected_crc32 = expected_crc;
     g_flash.phase_flags = flags;
     g_flash.clock_hz = clock_hz;
+    g_flash.has_expected_sha256 = has_image_digest;
+    g_flash.expected_sha256 = image_digest;
+    g_flash.cache_reused = image_cache_hit;
     g_flash.algorithms = std::move(algorithms);
-    g_flash.image.reserve(total);
+    if (image_cache_hit) g_flash.image = std::move(g_image_cache.image);
+    else g_flash.image.reserve(total);
+    const uint32_t received = image_cache_hit ? total : 0;
     start_response(response, sequence, command, kStatusOk);
     put32(response, kStateReceiving);
-    put32(response, 0);
-    put32(response, start);
-    ESP_LOGI(kTag, "FLASH_BEGIN session=%lu start=0x%08lx bytes=%lu algorithms=%lu",
+    put32(response, received);
+    put32(response, start + received);
+    ESP_LOGI(kTag, "FLASH_BEGIN session=%lu start=0x%08lx bytes=%lu algorithms=%lu image_cache=%s",
              (unsigned long)session, (unsigned long)start, (unsigned long)total,
-             (unsigned long)algorithm_count);
+             (unsigned long)algorithm_count, image_cache_hit ? "HIT" : "MISS");
     return true;
 }
 
@@ -526,19 +568,22 @@ bool handle_flash_end(uint32_t sequence, uint8_t command,
         return error_response(response, sequence, command, kStatusImageCrc, "flash crc");
     std::array<uint8_t, 32> actual_digest{};
     if (!sha256(g_flash.image.data(), g_flash.image.size(), actual_digest) ||
-        memcmp(actual_digest.data(), payload + 8, actual_digest.size()) != 0)
+        memcmp(actual_digest.data(), payload + 8, actual_digest.size()) != 0 ||
+        (g_flash.has_expected_sha256 && actual_digest != g_flash.expected_sha256))
         return error_response(response, sequence, command, kStatusImageSha256, "flash sha");
 
     g_progress_sequence = sequence;
     const esp_err_t execution = execute_flash_transaction();
     g_progress_sequence = 0;
     if (execution != ESP_OK) {
+        preserve_flash_image_cache(actual_digest);
         g_flash.state = kStateAborted;
         const std::string detail = g_execution_detail.empty()
             ? esp_err_to_name(execution) : g_execution_detail;
         return error_response(response, sequence, command, kStatusTarget,
                               detail.c_str());
     }
+    preserve_flash_image_cache(actual_digest);
     g_flash.state = kStateComplete;
     start_response(response, sequence, command, kStatusOk);
     put32(response, kStateComplete);
@@ -548,8 +593,6 @@ bool handle_flash_end(uint32_t sequence, uint8_t command,
     response.insert(response.end(), actual_digest.begin(), actual_digest.end());
     ESP_LOGI(kTag, "FLASH_END complete session=%lu bytes=%lu",
              (unsigned long)session, (unsigned long)g_flash.total);
-    g_flash.image.clear();
-    g_flash.image.shrink_to_fit();
     return true;
 }
 
@@ -587,6 +630,8 @@ bool process_frame(const uint8_t *request, size_t request_size,
     case kCmdAbort: {
         if (payload_size != 4 || read32(payload) != g_flash.session)
             return error_response(response, sequence, command, kStatusSession, "abort session");
+        if (g_flash.has_expected_sha256)
+            preserve_flash_image_cache(g_flash.expected_sha256);
         g_flash = {};
         g_flash.state = kStateAborted;
         start_response(response, sequence, command, kStatusOk);
@@ -601,6 +646,8 @@ bool process_frame(const uint8_t *request, size_t request_size,
 void abort_active_transactions()
 {
     g_pending = {};
+    if (g_flash.has_expected_sha256)
+        preserve_flash_image_cache(g_flash.expected_sha256);
     g_flash = {};
     g_flash.state = kStateAborted;
 }

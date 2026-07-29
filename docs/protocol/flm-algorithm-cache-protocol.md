@@ -1,4 +1,4 @@
-﻿# FLM 元数据、算法缓存与上传协议
+# FLM 元数据、算法缓存与上传协议
 
 更新时间：2026-07-29
 
@@ -41,6 +41,14 @@ PC AGDI Driver                         ESP32 Flash Service
 - 校验失败的临时镜像不进入有效缓存。
 - 固件升级或缓存格式变化时可整体失效。
 
+## 固件镜像缓存
+
+`FLASH_BEGIN` 在算法哈希列表后携带本次可加载镜像的 SHA-256。远端同时比较 Flash 起始地址、镜像长度、CRC32 和 SHA-256：
+
+- `MISS`：响应接收偏移 0，PC 正常发送 `FLASH_DATA`。
+- `HIT`：响应接收偏移等于镜像总长度，PC 跳过全部 `FLASH_DATA`，远端复用上一份完整镜像执行后续 FLM 阶段。
+
+镜像缓存在 ESP32 RAM 中，在设备本次运行期间跨局域网/公网 TCP 重连保留；ESP32 重启、镜像元数据变化或新镜像上传时失效。命中时 µVision 显示 `Image unchanged - cached`，日志记录 `FLASH_IMAGE_CACHE result=HIT`。
 ## Flash 事务
 
 `FLASH_BEGIN` 建立会话并声明目标范围、总长度、阶段标志、时钟及算法哈希。`FLASH_DATA` 按偏移传输镜像数据。`FLASH_END` 校验完整性后执行 FLM。

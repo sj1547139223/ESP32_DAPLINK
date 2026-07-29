@@ -274,7 +274,9 @@ bool FlashRpcTransport::ensure_algorithm(
 bool FlashRpcTransport::begin(
     uint32_t session, uint32_t start, uint32_t total,
     uint32_t image_crc32, uint32_t flags, uint32_t clock_hz,
-    const std::vector<std::array<uint8_t, 32>> &algorithms)
+    const std::vector<std::array<uint8_t, 32>> &algorithms,
+    const std::array<uint8_t, 32> &image_sha256,
+    bool &image_cache_hit)
 {
     std::vector<uint8_t> p;
     put32(p, session); put32(p, start); put32(p, total);
@@ -284,14 +286,23 @@ bool FlashRpcTransport::begin(
         put32(p, static_cast<uint32_t>(algorithms.size()));
         for (const auto &digest : algorithms)
             p.insert(p.end(), digest.begin(), digest.end());
+        p.insert(p.end(), image_sha256.begin(), image_sha256.end());
     }
+    image_cache_hit = false;
     Response r = request(FlashCommand::Begin, p.data(), p.size());
-    const bool valid = r.status == 0 && r.data.size() == 12 &&
-                       get32(r.data.data()) == 1 &&
-                       get32(r.data.data() + 4) == 0 &&
-                       get32(r.data.data() + 8) == start;
-    if (!valid && !r.status) fail("invalid FLASH_BEGIN response");
-    return valid;
+    if (r.status || r.data.size() != 12 || get32(r.data.data()) != 1) {
+        if (!r.status) fail("invalid FLASH_BEGIN response");
+        return false;
+    }
+    const uint32_t received = get32(r.data.data() + 4);
+    const uint32_t next_address = get32(r.data.data() + 8);
+    if (!((received == 0 && next_address == start) ||
+          (received == total && next_address == start + total))) {
+        fail("invalid FLASH_BEGIN cache state");
+        return false;
+    }
+    image_cache_hit = received == total;
+    return true;
 }
 
 bool FlashRpcTransport::data(uint32_t session, uint32_t offset,

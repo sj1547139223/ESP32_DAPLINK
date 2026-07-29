@@ -45,6 +45,8 @@ def main():
         assert len(flash_server.flash.algorithm_cache) == 1
         assert flash_server.flash.algorithm_cache_misses == 1
         assert flash_server.flash.algorithm_cache_hits == 1
+        assert flash_server.flash.image_cache_misses == 1
+        assert flash_server.flash.image_cache_hits == 1
         assert flash_server.flash.clock_hz == 8_000_000
     finally:
         server.shutdown()

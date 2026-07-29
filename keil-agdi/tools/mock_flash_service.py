@@ -119,6 +119,10 @@ class FlashService:
         self.algorithm_cache_misses = 0
         self.clock_hz = 0
         self.algorithm_hashes = []
+        self.expected_sha256 = None
+        self.image_cache = None
+        self.image_cache_hits = 0
+        self.image_cache_misses = 0
 
     @staticmethod
     def _new_stats():
@@ -240,13 +244,16 @@ class FlashService:
                 session, start, total, image_crc32, flags = struct.unpack_from("<IIIII", payload)
                 clock_hz = 0
                 algorithm_hashes = []
+                image_sha256 = None
                 if len(payload) != 20:
                     if len(payload) < 28:
                         raise FlashFault(STATUS_INVALID, "FLASH_BEGIN v2 payload is too short")
                     clock_hz, algo_count = struct.unpack_from("<II", payload, 20)
-                    if len(payload) != 28 + algo_count * 32:
+                    legacy_size = 28 + algo_count * 32
+                    if len(payload) not in (legacy_size, legacy_size + 32):
                         raise FlashFault(STATUS_INVALID, "FLASH_BEGIN algorithm list mismatch")
                     algorithm_hashes = [payload[28+i*32:60+i*32] for i in range(algo_count)]
+                    image_sha256 = payload[legacy_size:legacy_size + 32] or None
                     missing = [digest.hex() for digest in algorithm_hashes
                                if digest not in self.algorithm_cache]
                     if missing:
@@ -287,7 +294,21 @@ class FlashService:
                 self.flags = flags
                 self.clock_hz = clock_hz
                 self.algorithm_hashes = algorithm_hashes
-                self.buffer = bytearray()
+                self.expected_sha256 = image_sha256
+                cache_hit = bool(
+                    image_sha256 and self.image_cache and
+                    self.image_cache["start"] == start and
+                    self.image_cache["size"] == total and
+                    self.image_cache["crc32"] == image_crc32 and
+                    self.image_cache["sha256"] == image_sha256
+                )
+                if cache_hit:
+                    self.buffer = bytearray(self.image_cache["image"])
+                    self.image_cache_hits += 1
+                else:
+                    self.buffer = bytearray()
+                    if image_sha256:
+                        self.image_cache_misses += 1
                 self.final_image = None
                 self.final_crc32 = None
                 self.final_sha256 = None
@@ -297,8 +318,10 @@ class FlashService:
                     self.stats["erase_ops"] = 1
                     self.stats["erase_bytes"] = total
                 self.events.append(("FLASH_BEGIN", session, start, total, image_crc32,
-                                    flags, clock_hz, [x.hex() for x in algorithm_hashes]))
-                return struct.pack("<III", self.state, 0, start)
+                                    flags, clock_hz, [x.hex() for x in algorithm_hashes],
+                                    "HIT" if cache_hit else "MISS"))
+                received = total if cache_hit else 0
+                return struct.pack("<III", self.state, received, start + received)
 
             if command == CMD_FLASH_DATA:
                 if len(payload) < 12:
@@ -346,6 +369,10 @@ class FlashService:
                 self.final_image = image
                 self.final_crc32 = actual_crc32
                 self.final_sha256 = actual_sha256
+                self.image_cache = {
+                    "start": self.start, "size": len(image), "crc32": actual_crc32,
+                    "sha256": actual_sha256, "image": image,
+                }
                 self.state = STATE_COMPLETE
                 self.events.append(("FLASH_END", session, len(image), actual_crc32,
                                     actual_sha256.hex()))
