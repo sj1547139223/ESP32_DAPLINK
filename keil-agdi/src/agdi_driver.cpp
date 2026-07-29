@@ -34,6 +34,12 @@ std::atomic<bool> g_run_active{false};
 std::atomic<uint32_t> g_last_halt_pc{0};
 std::atomic<uint32_t> g_flash_session{1};
 std::mutex g_break_mutex;
+std::mutex g_debug_connection_mutex;
+std::mutex g_flash_connection_mutex;
+std::string g_debug_endpoint_host;
+std::string g_flash_endpoint_host;
+uint16_t g_debug_endpoint_port = 0;
+uint16_t g_flash_endpoint_port = 0;
 std::unordered_map<uint32_t, U32> g_memory_attributes;
 std::array<uint32_t, 6> g_breakpoints{};
 std::mutex g_prewarm_mutex;
@@ -270,6 +276,7 @@ const char *memory_code_name(U16 code)
 
 bool ensure_connected()
 {
+    std::lock_guard<std::mutex> connection_lock(g_debug_connection_mutex);
     const esp_dap::DriverSettings settings = esp_dap::load_driver_settings();
     if (settings.mode == esp_dap::ConnectionMode::UsbCmsisDap) {
         trace("DEBUG USB CMSIS-DAP mode selected; use Keil CMSIS-DAP driver");
@@ -285,12 +292,23 @@ bool ensure_connected()
         ? "127.0.0.1" : settings.lan_host;
     const uint16_t port = settings.mode == esp_dap::ConnectionMode::PublicRelay
         ? settings.local_debug_port : settings.debug_port;
+    if (g_transport.is_open() &&
+        (g_debug_endpoint_host != host || g_debug_endpoint_port != port)) {
+        trace("DEBUG endpoint changed old=%s:%u new=%s:%u; reconnecting",
+              g_debug_endpoint_host.c_str(), static_cast<unsigned>(g_debug_endpoint_port),
+              host.c_str(), static_cast<unsigned>(port));
+        g_transport.close();
+        g_debug_endpoint_host.clear();
+        g_debug_endpoint_port = 0;
+    }
     if (!g_transport.is_open()) {
         if (!g_transport.open(host.c_str(), port)) {
             trace("DEBUG connect failed host=%s port=%u error=%s", host.c_str(),
                   static_cast<unsigned>(port), g_transport.last_error().c_str());
             return false;
         }
+        g_debug_endpoint_host = host;
+        g_debug_endpoint_port = port;
         trace("DEBUG connected mode=%lu host=%s port=%u",
               static_cast<unsigned long>(settings.mode), host.c_str(),
               static_cast<unsigned>(port));
@@ -301,6 +319,7 @@ bool ensure_connected()
 
 bool ensure_flash_connected()
 {
+    std::lock_guard<std::mutex> connection_lock(g_flash_connection_mutex);
     const esp_dap::DriverSettings settings = esp_dap::load_driver_settings();
     if (settings.mode == esp_dap::ConnectionMode::UsbCmsisDap) {
         trace("FLASH USB CMSIS-DAP mode selected; use Keil CMSIS-DAP driver");
@@ -316,12 +335,23 @@ bool ensure_flash_connected()
         ? "127.0.0.1" : settings.lan_host;
     const uint16_t port = settings.mode == esp_dap::ConnectionMode::PublicRelay
         ? settings.local_flash_port : settings.flash_port;
+    if (g_flash_transport.is_open() &&
+        (g_flash_endpoint_host != host || g_flash_endpoint_port != port)) {
+        trace("FLASH endpoint changed old=%s:%u new=%s:%u; reconnecting",
+              g_flash_endpoint_host.c_str(), static_cast<unsigned>(g_flash_endpoint_port),
+              host.c_str(), static_cast<unsigned>(port));
+        g_flash_transport.close();
+        g_flash_endpoint_host.clear();
+        g_flash_endpoint_port = 0;
+    }
     if (g_flash_transport.is_open()) return true;
     if (!g_flash_transport.open(host.c_str(), port)) {
         trace("FLASH connect failed host=%s port=%u error=%s", host.c_str(),
               static_cast<unsigned>(port), g_flash_transport.last_error().c_str());
         return false;
     }
+    g_flash_endpoint_host = host;
+    g_flash_endpoint_port = port;
     trace("FLASH connected mode=%lu host=%s port=%u",
           static_cast<unsigned long>(settings.mode), host.c_str(),
           static_cast<unsigned>(port));
@@ -347,10 +377,15 @@ uint32_t active_vector_base(uint32_t fallback = 0x08000000u)
 bool restore_user_reset_vector(uint32_t vector_base, bool run_after)
 {
     uint8_t vectors[8]{};
-    if (!g_transport.read_memory(vector_base, vectors, sizeof(vectors))) {
-        trace("RESET_VECTOR read failed base=0x%08lX", static_cast<unsigned long>(vector_base));
-        return false;
+    bool vectors_read = false;
+    for (unsigned attempt = 1; attempt <= 4 && !vectors_read; ++attempt) {
+        if (attempt > 1) Sleep(50);
+        vectors_read = g_transport.read_memory(vector_base, vectors, sizeof(vectors));
+        if (!vectors_read)
+            trace("RESET_VECTOR read retry=%u base=0x%08lX", attempt,
+                  static_cast<unsigned long>(vector_base));
     }
+    if (!vectors_read) return false;
     const uint32_t initial_sp = uint32_t(vectors[0]) | (uint32_t(vectors[1]) << 8) |
         (uint32_t(vectors[2]) << 16) | (uint32_t(vectors[3]) << 24);
     const uint32_t reset_pc = uint32_t(vectors[4]) | (uint32_t(vectors[5]) << 8) |
@@ -870,13 +905,23 @@ bool upload_flash_image(FLASHPARM &flash)
         keil_status_message(elapsed_status);
     }
     if (verified && (phase_flags & 8u)) {
+        // FLM execution owns and reconfigures the target core. Rebuild the
+        // debug channel even when its TCP socket still looks open, especially
+        // after switching Public Relay <-> LAN in the same uVision process.
+        {
+            std::lock_guard<std::mutex> connection_lock(g_debug_connection_mutex);
+            g_transport.close();
+            g_debug_endpoint_host.clear();
+            g_debug_endpoint_port = 0;
+        }
         const bool connected = ensure_connected();
         bool reset_run = connected && g_transport.reset(true) &&
                          restore_user_reset_vector(flash.start, true);
         if (!reset_run && connected) reset_run = g_transport.reset(false);
         trace("FLASH_RESET_RUN result=%u vector=0x%08lX",
               reset_run ? 0u : 1u, static_cast<unsigned long>(flash.start));
-        verified = reset_run;
+        // Programming and verification already succeeded. Keep Flash Load
+        // successful while reporting reset/run separately in the trace.
     }
     trace("FLASH_END result state=%lu total=%lu crc32=0x%08lX verify_ok=%lu verified=%u",
           static_cast<unsigned long>(result.state),
@@ -1272,6 +1317,14 @@ extern "C" __declspec(dllexport) U32 __cdecl AG_Init(U16 nCode, void *vp)
             g_transport.detach();
             g_transport.close();
             g_flash_transport.close();
+            {
+                std::lock_guard<std::mutex> debug_lock(g_debug_connection_mutex);
+                g_debug_endpoint_host.clear(); g_debug_endpoint_port = 0;
+            }
+            {
+                std::lock_guard<std::mutex> flash_lock(g_flash_connection_mutex);
+                g_flash_endpoint_host.clear(); g_flash_endpoint_port = 0;
+            }
             return kSuccess;
         }
     }
