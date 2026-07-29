@@ -44,6 +44,7 @@ void close_client(Server &server)
 
 bool send_all(int socket_fd, const uint8_t *data, size_t size)
 {
+    const TickType_t started = xTaskGetTickCount();
     while (size) {
         const int sent = send(socket_fd, data, size, 0);
         if (sent > 0) {
@@ -51,7 +52,14 @@ bool send_all(int socket_fd, const uint8_t *data, size_t size)
             size -= static_cast<size_t>(sent);
             continue;
         }
-        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return false;
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            // Debug memory prefetch can temporarily fill lwIP's nonblocking
+            // send buffer. Preserve the client and wait for TCP backpressure
+            // to clear instead of dropping the complete debug session.
+            if (xTaskGetTickCount() - started >= pdMS_TO_TICKS(3000)) return false;
+            vTaskDelay(pdMS_TO_TICKS(1));
+            continue;
+        }
         return false;
     }
     return true;

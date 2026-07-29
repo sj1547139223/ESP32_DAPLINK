@@ -317,6 +317,20 @@ bool ensure_connected()
     return g_transport.attach(dpidr);
 }
 
+bool reconnect_debug_transport()
+{
+    {
+        std::lock_guard<std::mutex> connection_lock(g_debug_connection_mutex);
+        g_transport.close();
+        g_debug_endpoint_host.clear();
+        g_debug_endpoint_port = 0;
+    }
+    Sleep(30);
+    const bool ok = ensure_connected();
+    trace("DEBUG reconnect result=%u", ok ? 0u : 1u);
+    return ok;
+}
+
 bool ensure_flash_connected()
 {
     std::lock_guard<std::mutex> connection_lock(g_flash_connection_mutex);
@@ -967,9 +981,14 @@ bool publish_current_pc(const char *reason)
 {
     std::unordered_map<unsigned, uint32_t> values;
     if (!g_transport.read_registers(0x1FFFF, values)) {
-        trace("CURRENT_PC read failed reason=%s error=%s", reason,
+        trace("CURRENT_PC read failed reason=%s error=%s; reconnecting", reason,
               g_transport.last_error().c_str());
-        return false;
+        if (!reconnect_debug_transport() ||
+            !g_transport.read_registers(0x1FFFF, values)) {
+            trace("CURRENT_PC retry failed reason=%s error=%s", reason,
+                  g_transport.last_error().c_str());
+            return false;
+        }
     }
     const auto found = values.find(15);
     if (found == values.end()) {
@@ -1046,14 +1065,13 @@ bool wait_until_halted()
         }
         uint32_t state = 0;
         if (!g_transport.state(state)) {
-            // A public relay hiccup must not abandon a running target in an
-            // inconsistent Keil stop state. Retry transient failures.
-            if (++state_failures > 3) {
+            // Rebuild a dead LAN/relay session before the next state poll.
+            if (++state_failures > 3 || !reconnect_debug_transport()) {
                 trace("RUN state poll failed error=%s",
                       g_transport.last_error().c_str());
                 return false;
             }
-            Sleep(200);
+            Sleep(100);
             continue;
         }
         state_failures = 0;
