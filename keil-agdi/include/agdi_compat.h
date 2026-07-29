@@ -49,6 +49,18 @@ struct SUPP {
     U32 ResetR : 1;
     U32 ExtBrk : 1;
     U32 LaSupp : 1;
+    U32 ExtBrkSupp : 1;
+    U32 ExcTrcSupp : 1;
+    U32 DbgRecoverySupp : 1;
+    U32 SwBreakConfSupp : 1;
+    U32 PowerMeasurement : 1;
+    U32 TargetMap : 1;
+    U32 ItmTrace : 1;
+    U32 DbgUnitTimer : 1;
+    U32 TpData : 1;
+    U32 TpInstrRunSusp : 1;
+    U32 TpInstrHalt : 1;
+    U32 reserved : 12;
 };
 
 struct OIL {
@@ -109,6 +121,7 @@ constexpr U16 AG_F_COVERAGE = 0x04;
 constexpr U16 AG_F_PALYZE = 0x05;
 constexpr U16 AG_F_MEMMAP = 0x06;
 constexpr U16 AG_F_RESETR = 0x07;
+constexpr U16 AG_F_EXTBRKSUPP = 0x0E;
 constexpr U16 AG_INITBPHEAD = 0x0E;
 constexpr U16 AG_INITCURPC = 0x0F;
 constexpr U16 AG_INITCALLBACK = 0x12;
@@ -165,4 +178,17 @@ constexpr U16 AG_BPENABLE = 0x08;
 constexpr U16 AG_BPDISABLE = 0x09;
 constexpr U16 AG_BPKILL = 0x0A;
 constexpr U16 AG_BPSET = 0x0B;
+constexpr U16 AG_CANHANDLEBP = 0x0C;
+
+constexpr U16 AG_BF_LINK = 0x01;
+constexpr U16 AG_BF_UNLINK = 0x02;
+constexpr U16 AG_BF_QUERY = 0x03;
+constexpr U16 AG_BF_CHANGE = 0x04;
+constexpr U16 AG_BF_ACCEPT = 0x05;
+constexpr U16 AG_BF_CLEARATTR = 0x06;
+constexpr U16 AG_BF_SETATTR = 0x07;
+constexpr U16 AG_BF_GETHEAD = 0x08;
+constexpr U16 AG_BF_TARGET = 0x09;
+
+static_assert(sizeof(SUPP) == sizeof(U32), "AGDI SUPP must remain a 32-bit feature word");
 

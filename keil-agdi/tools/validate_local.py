@@ -7,7 +7,13 @@ import pathlib
 import subprocess
 import threading
 
-from debug_rpc_client import CMD_READ_MEMORY, CMD_WRITE_MEMORY, CMD_WRITE_REGISTERS
+from debug_rpc_client import (
+    CMD_CLEAR_BREAKPOINT,
+    CMD_READ_MEMORY,
+    CMD_SET_BREAKPOINT,
+    CMD_WRITE_MEMORY,
+    CMD_WRITE_REGISTERS,
+)
 from mock_remote_probe import MockProbeServer, run_self_test
 from mock_flash_service import MockFlashServer, STATE_COMPLETE
 
@@ -38,7 +44,9 @@ def main():
         # writes come from DHCSR step conditioning and DBGMCU watchdog freeze.
         assert counts[CMD_WRITE_MEMORY] >= 3, counts
         assert counts[CMD_READ_MEMORY] >= 1, counts
-        assert counts[CMD_WRITE_REGISTERS] == 1, counts
+        assert counts[CMD_WRITE_REGISTERS] == 2, counts
+        assert counts[CMD_SET_BREAKPOINT] == 2, counts
+        assert counts[CMD_CLEAR_BREAKPOINT] == 2, counts
         assert flash_server.flash.state == STATE_COMPLETE
         assert len(flash_server.flash.final_image) == 39584
         assert flash_server.flash.stats["verify_ops"] == 1

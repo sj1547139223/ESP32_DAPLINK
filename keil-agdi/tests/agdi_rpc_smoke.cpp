@@ -1,7 +1,9 @@
 #include "agdi_compat.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <thread>
 #include <vector>
 #include <windows.h>
 
@@ -33,8 +35,10 @@ int main(int argc, char **argv)
 
     SUPP support{};
     if (init(AG_INITFEATURES, &support) != 0) return fail("connect through AG_Init");
-    if (!support.MemAccR || !support.RegAccR || !support.ResetR)
+    if (!support.MemAccR || !support.RegAccR || !support.ResetR || !support.ExtBrkSupp)
         return fail("AGDI feature declaration");
+    if (init(AG_GETFEATURE | AG_F_EXTBRKSUPP, nullptr) != 1)
+        return fail("AGDI live-breakpoint feature query");
 
     std::vector<UC8> expected(1500);
     for (size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<UC8>((i * 29) & 0xFF);
@@ -67,11 +71,37 @@ int main(int argc, char **argv)
 
     // uVision hands AG_BpInfo a GADR for address-specific notifications.
     GADR bp_address{0x08000110, 0, 0, 0};
-    if (breakpoint(AG_BPSET, &bp_address) != 0) return fail("AG_BpInfo set");
+    if (breakpoint(AG_BPSET, &bp_address) != AG_ATR_BREAK) return fail("AG_BpInfo set");
     if (go_step(AG_GOFORBRK, 0, nullptr) != 0) return fail("AG_GoStep run to breakpoint");
     if (all_registers(AG_READ, &regs) != 0 || regs.cur[15] != 0x08000110)
         return fail("breakpoint PC");
     if (breakpoint(AG_BPKILL, &bp_address) != 0) return fail("AG_BpInfo clear");
+
+    // Extended AGDI breakpoint flow: uVision queries whether a breakpoint can
+    // be changed while AG_GOFORBRK is active, then sends the normal set/kill
+    // notification on its UI thread. The running target must stop at the newly
+    // installed comparator without an explicit user Pause.
+    regs.cur[15] = 0x08000200;
+    if (all_registers(AG_WRITE, &regs) != 0) return fail("prepare live breakpoint PC");
+    GADR live_bp{0x08000220, 0, 0, 0};
+    U32 run_result = 0xFFFFFFFFu;
+    std::thread run_thread([&] { run_result = go_step(AG_GOFORBRK, 0, nullptr); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (breakpoint(AG_CANHANDLEBP, &live_bp) != 1) {
+        go_step(AG_STOPRUN, 0, nullptr);
+        run_thread.join();
+        return fail("AG_CANHANDLEBP while running");
+    }
+    if (breakpoint(AG_BPSET, &live_bp) != AG_ATR_BREAK) {
+        go_step(AG_STOPRUN, 0, nullptr);
+        run_thread.join();
+        return fail("AG_BPSET while running");
+    }
+    run_thread.join();
+    if (run_result != 0) return fail("live breakpoint run completion");
+    if (all_registers(AG_READ, &regs) != 0 || regs.cur[15] != 0x08000220)
+        return fail("live breakpoint PC");
+    if (breakpoint(AG_BPKILL, &live_bp) != 0) return fail("live breakpoint clear");
 
     if (init(AG_EXECITEM | AG_RESET, nullptr) != 0) return fail("AGDI reset");
     if (init(AG_EXECITEM | AG_UNINIT, nullptr) != 0) return fail("AGDI disconnect");

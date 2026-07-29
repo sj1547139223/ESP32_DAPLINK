@@ -33,6 +33,7 @@ std::atomic<bool> g_stop_requested{false};
 std::atomic<bool> g_run_active{false};
 std::atomic<uint32_t> g_last_halt_pc{0};
 std::atomic<uint32_t> g_flash_session{1};
+std::atomic<uint64_t> g_break_event_sequence{1};
 std::mutex g_break_mutex;
 std::mutex g_debug_connection_mutex;
 std::mutex g_flash_connection_mutex;
@@ -60,10 +61,9 @@ constexpr uint32_t kDhcsrDebugEn = 1u << 0;
 constexpr uint32_t kDhcsrHaltReq = 1u << 1;
 constexpr uint32_t kDhcsrMaskInts = 1u << 3;
 
-// Breakpoints are only accepted while the target is halted. uVision defers
-// its official AG_BpInfo set/kill notifications until the next stop; clicks
-// made while the target runs take effect at that stop rather than being
-// guessed from query/opcode-read traffic, which proved unreliable.
+// ExtBrkSupp + AG_CANHANDLEBP tell uVision that address breakpoints may be
+// changed while the target executes. Notifications are applied directly to
+// the remote FPB comparators; no opcode-read inference is involved.
 
 std::mutex g_trace_mutex;
 
@@ -990,6 +990,20 @@ int find_breakpoint_slot(uint32_t address);
 int allocate_breakpoint_slot(uint32_t address);
 bool remove_breakpoint(uint32_t address);
 
+uint64_t next_break_event()
+{
+    return g_break_event_sequence.fetch_add(1);
+}
+
+bool list_breakpoint_enabled(uint32_t address)
+{
+    AG_BP *bp = g_bp_head ? *g_bp_head : nullptr;
+    for (unsigned visited = 0; bp && visited < 256; ++visited, bp = bp->next) {
+        if (bp->type == 0 && bp->Adr == address) return bp->enabled != 0;
+    }
+    return false;
+}
+
 bool publish_current_pc(const char *reason)
 {
     std::unordered_map<unsigned, uint32_t> values;
@@ -1163,6 +1177,9 @@ bool remove_breakpoint(uint32_t address)
     if (slot < 0) return true;
     if (!g_transport.clear_breakpoint(static_cast<uint8_t>(slot))) return false;
     g_breakpoints[slot] = 0;
+    trace("BREAKPOINT remote-clear event=%llu slot=%d address=0x%08lX",
+          static_cast<unsigned long long>(next_break_event()), slot,
+          static_cast<unsigned long>(address));
     return true;
 }
 
@@ -1185,6 +1202,11 @@ unsigned program_uvision_breakpoints()
     // project-side node never holds the execution thread indefinitely.
     for (unsigned visited = 0; bp && visited < 256; ++visited, bp = bp->next) {
         if (bp->type != 0 || !bp->enabled || !bp->Adr) continue;
+        const auto explicit_state = g_memory_attributes.find(bp->Adr);
+        if (explicit_state != g_memory_attributes.end() &&
+            (!(explicit_state->second & AG_ATR_BREAK) ||
+             (explicit_state->second & AG_ATR_BPDIS)))
+            continue;
         if (find_breakpoint_slot(bp->Adr) >= 0) continue;
         const int slot = allocate_breakpoint_slot(bp->Adr);
         trace("BREAKPOINT sync address=0x%08lX enabled=%u slot=%d",
@@ -1258,6 +1280,7 @@ extern "C" __declspec(dllexport) U32 __cdecl AG_Init(U16 nCode, void *vp)
             support->RegAccR = 1;
             support->ResetR = 1;
             support->ExtBrk = 1;
+            support->ExtBrkSupp = 1;
         }
         const U32 result = ensure_connected() ? kSuccess : kFailure;
         if (result == kSuccess) freeze_target_watchdogs();
@@ -1265,11 +1288,20 @@ extern "C" __declspec(dllexport) U32 __cdecl AG_Init(U16 nCode, void *vp)
         return result;
     }
     if (group == AG_GETFEATURE) {
+        U32 result = 0;
         switch (item) {
-        case AG_F_MEMACCR: case AG_F_REGACCR: case AG_F_RESETR: return 1;
-        case AG_F_TRACE: case AG_F_COVERAGE: case AG_F_PALYZE: case AG_F_MEMMAP: return 0;
-        default: return 0;
+        case AG_F_MEMACCR: case AG_F_REGACCR: case AG_F_RESETR:
+        case AG_F_EXTBRKSUPP:
+            result = 1;
+            break;
+        case AG_F_TRACE: case AG_F_COVERAGE: case AG_F_PALYZE: case AG_F_MEMMAP:
+        default:
+            result = 0;
+            break;
         }
+        trace("AG_Init AG_GETFEATURE item=0x%02X result=%lu", item,
+              static_cast<unsigned long>(result));
+        return result;
     }
     // ?Vision spends several seconds parsing AXF symbols between 0x0321
     // and 0x0322. Reset/halt and persistent RAM prefetch are independent of
@@ -1487,8 +1519,9 @@ bool step_over_current_breakpoint()
     const uint32_t pc = g_last_halt_pc.load() & ~1u;
     if (!pc) return true;
     const auto found = g_memory_attributes.find(pc);
-    if (found == g_memory_attributes.end() ||
-        !(found->second & AG_ATR_BREAK) || (found->second & AG_ATR_BPDIS))
+    const bool attribute_break = found != g_memory_attributes.end() &&
+        (found->second & AG_ATR_BREAK) && !(found->second & AG_ATR_BPDIS);
+    if (!attribute_break && !list_breakpoint_enabled(pc))
         return true;
 
     // FPB comparators are currently clear. Advance once before reinstalling
@@ -1556,47 +1589,88 @@ extern "C" __declspec(dllexport) U32 __cdecl AG_GoStep(U16 nCode, U32 nSteps, GA
 
 extern "C" __declspec(dllexport) U32 __cdecl AG_BpInfo(U16 nCode, void *vp)
 {
-    // AG_BpInfo receives a GADR for address-specific operations. Keep the
-    // classic AGDI attribute image authoritative; uVision uses these bits for
-    // both the editor marker and the list later traversed by AG_GoStep.
+    // Address-specific notifications carry a GADR. The returned value is the
+    // breakpoint attribute nibble, except AG_CANHANDLEBP which returns bool.
     auto *address = static_cast<GADR *>(vp);
-    if ((nCode == AG_BPQUERY || nCode == AG_BPEXQUERY) && address)
-        return AG_MemAtt(AG_GETMEMATT, 0, address);
+    if ((nCode == AG_BPQUERY || nCode == AG_BPEXQUERY) && address) {
+        std::lock_guard<std::mutex> lock(g_break_mutex);
+        const auto found = g_memory_attributes.find(address->Adr);
+        return found == g_memory_attributes.end()
+            ? 0 : found->second & (AG_ATR_BREAK | AG_ATR_BPDIS);
+    }
 
     std::lock_guard<std::mutex> lock(g_break_mutex);
+    if (nCode == AG_CANHANDLEBP) {
+        if (!address) return 0;
+        const auto found = g_memory_attributes.find(address->Adr);
+        const bool known = found != g_memory_attributes.end() &&
+            (found->second & (AG_ATR_BREAK | AG_ATR_BPDIS));
+        const bool installed = find_breakpoint_slot(address->Adr) >= 0;
+        const bool free_slot = std::find(g_breakpoints.begin(), g_breakpoints.end(), 0u) !=
+                               g_breakpoints.end();
+        const U32 result = (known || installed || free_slot) ? 1u : 0u;
+        trace("BREAKPOINT can-handle event=%llu address=0x%08lX running=%u result=%lu",
+              static_cast<unsigned long long>(next_break_event()),
+              static_cast<unsigned long>(address->Adr), g_run_active.load() ? 1u : 0u,
+              static_cast<unsigned long>(result));
+        return result;
+    }
+
     if (nCode == AG_BPDISALL || nCode == AG_BPKILLALL) {
+        unsigned changed = 0;
+        AG_BP *bp = g_bp_head ? *g_bp_head : nullptr;
+        for (unsigned visited = 0; bp && visited < 256; ++visited, bp = bp->next) {
+            if (bp->type != 0 || !bp->Adr) continue;
+            U32 &attributes = g_memory_attributes[bp->Adr];
+            if (nCode == AG_BPDISALL)
+                attributes = (attributes & ~AG_ATR_BREAK) | AG_ATR_BPDIS;
+            else
+                attributes &= ~(AG_ATR_BREAK | AG_ATR_BPDIS);
+            ++changed;
+        }
         for (auto &entry : g_memory_attributes) {
             if (nCode == AG_BPDISALL)
                 entry.second = (entry.second & ~AG_ATR_BREAK) | AG_ATR_BPDIS;
             else
                 entry.second &= ~(AG_ATR_BREAK | AG_ATR_BPDIS);
         }
-        trace("AG_BpInfo notification code=0x%02X all", nCode);
-        return kSuccess;
+        if (g_run_active.load()) clear_programmed_breakpoints();
+        trace("AG_BpInfo notification event=%llu code=0x%02X all changed=%u running=%u",
+              static_cast<unsigned long long>(next_break_event()), nCode, changed,
+              g_run_active.load() ? 1u : 0u);
+        return changed;
     }
     if (!address) return kSuccess;
 
     U32 &attributes = g_memory_attributes[address->Adr];
+    const U32 previous = attributes;
+    bool target_ok = true;
     switch (nCode) {
     case AG_BPSET:
     case AG_BPENABLE:
         attributes = (attributes & ~AG_ATR_BPDIS) | AG_ATR_BREAK;
+        if (g_run_active.load()) target_ok = allocate_breakpoint_slot(address->Adr) >= 0;
         break;
     case AG_BPDISABLE:
         attributes = (attributes & ~AG_ATR_BREAK) | AG_ATR_BPDIS;
+        if (g_run_active.load()) target_ok = remove_breakpoint(address->Adr);
         break;
     case AG_BPKILL:
         attributes &= ~(AG_ATR_BREAK | AG_ATR_BPDIS);
+        if (g_run_active.load()) target_ok = remove_breakpoint(address->Adr);
         break;
     default:
         break;
     }
+    if (!target_ok) attributes = previous;
     if (nCode == AG_BPSET || nCode == AG_BPENABLE || nCode == AG_BPDISABLE ||
         nCode == AG_BPKILL)
-        trace("AG_BpInfo notification code=0x%02X address=0x%08lX attr=0x%08lX",
-              nCode, static_cast<unsigned long>(address->Adr),
-              static_cast<unsigned long>(attributes));
-    return kSuccess;
+        trace("AG_BpInfo notification event=%llu code=0x%02X address=0x%08lX attr=0x%08lX running=%u target_ok=%u",
+              static_cast<unsigned long long>(next_break_event()), nCode,
+              static_cast<unsigned long>(address->Adr),
+              static_cast<unsigned long>(attributes), g_run_active.load() ? 1u : 0u,
+              target_ok ? 1u : 0u);
+    return attributes & (AG_ATR_BREAK | AG_ATR_BPDIS);
 }
 
 extern "C" __declspec(dllexport) AG_BP *__cdecl AG_BreakFunc(U16 nCode, U16 n1, GADR *pA, AG_BP *pB)
@@ -1607,31 +1681,41 @@ extern "C" __declspec(dllexport) AG_BP *__cdecl AG_BreakFunc(U16 nCode, U16 n1, 
           pB ? static_cast<unsigned>(pB->enabled) : 0u,
           pB ? static_cast<unsigned>(pB->type) : 0u);
 
-    // Codes 3, 6, 7 and 8 are legacy/no-op notifications. In particular,
-    // code 6 with null parameters is not a capability query. Returning a
-    // fabricated node there can replace/corrupt uVision's empty BP head.
-    if (nCode == 6) {
-        std::lock_guard<std::mutex> lock(g_break_mutex);
-        for (auto &entry : g_memory_attributes)
-            entry.second &= ~(AG_ATR_BREAK | AG_ATR_BPDIS);
+    // Attribute-cache notifications are no-ops in native Cortex AGDI drivers.
+    // In particular AG_BF_CLEARATTR with null parameters must not erase the
+    // driver's breakpoint model.
+    if (nCode == AG_BF_CLEARATTR || nCode == AG_BF_SETATTR ||
+        nCode == AG_BF_QUERY || nCode == AG_BF_GETHEAD)
         return pB;
-    }
 
-    if (pA && pB && nCode != 5) {
+    if (pA && pB && nCode != AG_BF_ACCEPT) {
         std::lock_guard<std::mutex> lock(g_break_mutex);
         U32 &attributes = g_memory_attributes[pA->Adr];
-        if (nCode == 2) {
+        bool enable = false;
+        bool change_target = false;
+        if (nCode == AG_BF_UNLINK) {
             attributes &= ~(AG_ATR_BREAK | AG_ATR_BPDIS);
-        } else if (nCode == 1 || nCode == 4) {
+            change_target = true;
+        } else if (nCode == AG_BF_LINK || nCode == AG_BF_CHANGE ||
+                   nCode == AG_BF_TARGET) {
             if (pB->enabled)
                 attributes = (attributes & ~AG_ATR_BPDIS) | AG_ATR_BREAK;
             else
                 attributes = (attributes & ~AG_ATR_BREAK) | AG_ATR_BPDIS;
+            enable = pB->enabled != 0;
+            change_target = true;
+        }
+        if (change_target && g_run_active.load() && pB->type == 0) {
+            const bool ok = enable ? allocate_breakpoint_slot(pA->Adr) >= 0
+                                   : remove_breakpoint(pA->Adr);
+            trace("AG_BreakFunc target-sync event=%llu code=0x%02X address=0x%08lX enable=%u running=1 ok=%u",
+                  static_cast<unsigned long long>(next_break_event()), nCode,
+                  static_cast<unsigned long>(pA->Adr), enable ? 1u : 0u, ok ? 1u : 0u);
         }
     }
     // Accept address and conditional code breakpoints. Data watchpoints are
     // not part of the current FPB-only transport.
-    if (nCode == 5 && pB && pB->type == 2) return nullptr;
+    if (nCode == AG_BF_ACCEPT && pB && pB->type == 2) return nullptr;
     return pB;
 }
 

@@ -187,6 +187,12 @@ class MockTarget:
                 if slot >= 8:
                     raise RpcFault(STATUS_TARGET)
                 self.breakpoints[slot] = address & ~1
+                # Model a running core eventually reaching a comparator that
+                # was installed after CMD_RUN. This exercises AGDI's extended
+                # live-breakpoint path rather than only pre-run breakpoints.
+                if not self.halted:
+                    self.registers[15] = address & ~1
+                    self.halted = True
                 return b""
 
             if command == CMD_CLEAR_BREAKPOINT:
