@@ -211,6 +211,34 @@ esp_err_t parse_buffer(const uint8_t *data, size_t size, ParsedFlm &flm, std::st
         return ESP_ERR_INVALID_ARG;
     }
 
+    // Resolve the symbol table before building the target-RAM image.  CMSIS
+    // FLM files commonly place the host-only DevDscr/FlashDevice block in a
+    // separate PT_LOAD segment.  Uploading that descriptor wastes target RAM
+    // and breaks algorithms whose configured RAM is intentionally small.
+    Elf32_Shdr symtab_shdr = {};
+    Elf32_Shdr strtab_shdr = {};
+    bool found_symtab = false;
+    for (uint16_t i = 0; i < ehdr.e_shnum; ++i) {
+        Elf32_Shdr shdr;
+        if (!read_at(data, size, ehdr.e_shoff + i * ehdr.e_shentsize,
+                     &shdr, sizeof(shdr))) continue;
+        if (shdr.sh_type == SHT_SYMTAB) {
+            symtab_shdr = shdr;
+            Elf32_Shdr link_shdr;
+            if (read_at(data, size,
+                        ehdr.e_shoff + shdr.sh_link * ehdr.e_shentsize,
+                        &link_shdr, sizeof(link_shdr))) {
+                strtab_shdr = link_shdr;
+                found_symtab = true;
+            }
+            break;
+        }
+    }
+    uint32_t flash_device_addr = 0;
+    if (found_symtab)
+        find_symbol(data, size, symtab_shdr, strtab_shdr,
+                    "FlashDevice", flash_device_addr);
+
     // Find PT_LOAD segments and merge into code blob
     uint32_t code_min_addr = 0xFFFFFFFF;
     uint32_t code_max_addr = 0;
@@ -221,9 +249,15 @@ esp_err_t parse_buffer(const uint8_t *data, size_t size, ParsedFlm &flm, std::st
             continue;
         }
         if (phdr.p_type != PT_LOAD || phdr.p_filesz == 0) continue;
-
+        if (flash_device_addr && phdr.p_vaddr >= flash_device_addr) continue;
+        const uint64_t raw_end = uint64_t(phdr.p_vaddr) + phdr.p_memsz;
+        uint32_t segment_end = raw_end > 0xFFFFFFFFull
+            ? 0xFFFFFFFFu : static_cast<uint32_t>(raw_end);
+        if (flash_device_addr && segment_end > flash_device_addr)
+            segment_end = flash_device_addr;
+        if (phdr.p_vaddr >= segment_end) continue;
         if (phdr.p_vaddr < code_min_addr) code_min_addr = phdr.p_vaddr;
-        if (phdr.p_vaddr + phdr.p_memsz > code_max_addr) code_max_addr = phdr.p_vaddr + phdr.p_memsz;
+        if (segment_end > code_max_addr) code_max_addr = segment_end;
     }
 
     if (code_min_addr >= code_max_addr) {
@@ -233,7 +267,7 @@ esp_err_t parse_buffer(const uint8_t *data, size_t size, ParsedFlm &flm, std::st
 
     flm.code_base = code_min_addr;
     flm.code_size = code_max_addr - code_min_addr;
-    flm.code.resize(flm.code_size, 0xFF);
+    flm.code.resize(flm.code_size, 0x00);
 
     // Load all PT_LOAD segments into the code blob
     for (uint16_t i = 0; i < ehdr.e_phnum; ++i) {
@@ -242,35 +276,19 @@ esp_err_t parse_buffer(const uint8_t *data, size_t size, ParsedFlm &flm, std::st
             continue;
         }
         if (phdr.p_type != PT_LOAD || phdr.p_filesz == 0) continue;
-
-        uint32_t offset_in_blob = phdr.p_vaddr - code_min_addr;
-        if (!read_at(data, size, phdr.p_offset, flm.code.data() + offset_in_blob, phdr.p_filesz)) {
+        if (phdr.p_vaddr < code_min_addr || phdr.p_vaddr >= code_max_addr) continue;
+        uint32_t copy_size = phdr.p_filesz;
+        if (uint64_t(phdr.p_vaddr) + copy_size > code_max_addr)
+            copy_size = code_max_addr - phdr.p_vaddr;
+        const uint32_t offset_in_blob = phdr.p_vaddr - code_min_addr;
+        if (!read_at(data, size, phdr.p_offset,
+                     flm.code.data() + offset_in_blob, copy_size)) {
             error_message = "Failed to read load segment";
             return ESP_ERR_INVALID_SIZE;
         }
     }
 
-    // Find section headers for symbol resolution
-    Elf32_Shdr symtab_shdr = {};
-    Elf32_Shdr strtab_shdr = {};
-    bool found_symtab = false;
-
-    for (uint16_t i = 0; i < ehdr.e_shnum; ++i) {
-        Elf32_Shdr shdr;
-        if (!read_at(data, size, ehdr.e_shoff + i * ehdr.e_shentsize, &shdr, sizeof(shdr))) {
-            continue;
-        }
-        if (shdr.sh_type == SHT_SYMTAB) {
-            symtab_shdr = shdr;
-            // The linked string table
-            Elf32_Shdr link_shdr;
-            if (read_at(data, size, ehdr.e_shoff + shdr.sh_link * ehdr.e_shentsize, &link_shdr, sizeof(link_shdr))) {
-                strtab_shdr = link_shdr;
-            }
-            found_symtab = true;
-            break;
-        }
-    }
+    // Symbol and string tables were resolved before the RAM image.
 
     // Resolve function entry points
     flm.func = {};
@@ -282,11 +300,30 @@ esp_err_t parse_buffer(const uint8_t *data, size_t size, ParsedFlm &flm, std::st
         find_symbol(data, size, symtab_shdr, strtab_shdr, "ProgramPage", flm.func.program_page);
         find_symbol(data, size, symtab_shdr, strtab_shdr, "Verify", flm.func.verify);
 
-        // Find FlashDevice descriptor
-        uint32_t flash_device_addr = 0;
-        if (find_symbol(data, size, symtab_shdr, strtab_shdr, "FlashDevice", flash_device_addr)) {
-            uint32_t fd_offset = flash_device_addr - code_min_addr;
-            parse_flash_device(flm.code.data(), flm.code.size(), fd_offset, flm.device);
+        // RWPI flash algorithms address PrgData through R9/static-base.
+        // Preserve the ELF virtual address; target_exec relocates it to the
+        // actual target-RAM load address.
+        if (!find_symbol(data, size, symtab_shdr, strtab_shdr,
+                         "PrgData", flm.static_base)) {
+            flm.static_base = flm.code_base;
+        }
+
+        // FlashDevice is host metadata, so parse it from the ELF file rather
+        // than from the target-RAM image that deliberately excludes DevDscr.
+        if (flash_device_addr) {
+            for (uint16_t i = 0; i < ehdr.e_phnum; ++i) {
+                Elf32_Phdr phdr;
+                if (!read_at(data, size, ehdr.e_phoff + i * ehdr.e_phentsize,
+                             &phdr, sizeof(phdr)) || phdr.p_type != PT_LOAD)
+                    continue;
+                const uint64_t end = uint64_t(phdr.p_vaddr) + phdr.p_filesz;
+                if (flash_device_addr >= phdr.p_vaddr && flash_device_addr < end) {
+                    const uint32_t file_offset = phdr.p_offset +
+                        (flash_device_addr - phdr.p_vaddr);
+                    parse_flash_device(data, size, file_offset, flm.device);
+                    break;
+                }
+            }
         }
     }
 
@@ -294,8 +331,9 @@ esp_err_t parse_buffer(const uint8_t *data, size_t size, ParsedFlm &flm, std::st
     flm.stack_size = 512;
 
     // Validate required functions
-    if (flm.func.init == 0 && flm.func.erase_sector == 0 && flm.func.program_page == 0) {
-        error_message = "FLM missing required functions (Init/EraseSector/ProgramPage)";
+    if (flm.func.init == 0 || flm.func.uninit == 0 ||
+        flm.func.erase_sector == 0 || flm.func.program_page == 0) {
+        error_message = "FLM missing required function (Init/UnInit/EraseSector/ProgramPage)";
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -306,6 +344,9 @@ esp_err_t parse_buffer(const uint8_t *data, size_t size, ParsedFlm &flm, std::st
              (unsigned long)flm.func.init,
              (unsigned long)flm.func.erase_sector,
              (unsigned long)flm.func.program_page);
+    ESP_LOGI(kTag, "  ELF base=0x%08lx static-base=0x%08lx",
+             (unsigned long)flm.code_base,
+             (unsigned long)flm.static_base);
     ESP_LOGI(kTag, "  Device: %s base=0x%08lx size=0x%lx page=%lu",
              flm.device.name,
              (unsigned long)flm.device.dev_addr,

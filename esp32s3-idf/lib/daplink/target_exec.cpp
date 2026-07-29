@@ -124,7 +124,9 @@ esp_err_t wait_halt(uint32_t timeout_ms)
 
 namespace target_exec {
 
-esp_err_t setup(const flm_parser::ParsedFlm &flm, uint32_t ram_base, uint32_t ram_size, RamLayout &layout)
+esp_err_t setup(const flm_parser::ParsedFlm &flm, uint32_t ram_base,
+                uint32_t ram_size, uint32_t requested_rw_base,
+                RamLayout &layout)
 {
     ESP_RETURN_ON_ERROR(ap_word_access(), kTag, "AP init failed");
     ESP_RETURN_ON_ERROR(halt_core(), kTag, "halt failed");
@@ -133,7 +135,16 @@ esp_err_t setup(const flm_parser::ParsedFlm &flm, uint32_t ram_base, uint32_t ra
     layout.ram_base = ram_base;
     layout.ram_size = ram_size;
     layout.code_addr = ram_base;
+    layout.code_base = flm.code_base;
     layout.code_size = flm.code_size;
+    if (requested_rw_base != 0xFFFFFFFFu) {
+        layout.static_base = requested_rw_base;
+    } else if (flm.static_base >= flm.code_base &&
+               flm.static_base < flm.code_base + flm.code_size) {
+        layout.static_base = ram_base + (flm.static_base - flm.code_base);
+    } else {
+        layout.static_base = ram_base;
+    }
 
     // BKPT instruction right after code (aligned to 4)
     layout.bkpt_addr = (ram_base + flm.code_size + 3) & ~3U;
@@ -150,8 +161,9 @@ esp_err_t setup(const flm_parser::ParsedFlm &flm, uint32_t ram_base, uint32_t ra
     }
     layout.buf_size = buf_end - layout.buf_addr;
 
-    ESP_LOGI(kTag, "RAM layout: code=0x%08lx bkpt=0x%08lx sp=0x%08lx buf=0x%08lx(%lu)",
+    ESP_LOGI(kTag, "RAM layout: code=0x%08lx r9=0x%08lx bkpt=0x%08lx sp=0x%08lx buf=0x%08lx(%lu)",
              (unsigned long)layout.code_addr,
+             (unsigned long)layout.static_base,
              (unsigned long)layout.bkpt_addr,
              (unsigned long)layout.stack_ptr,
              (unsigned long)layout.buf_addr,
@@ -187,7 +199,14 @@ esp_err_t call_function(const RamLayout &layout, uint32_t func_addr,
 
     // The function address from FLM is relative to code_base (usually 0).
     // Adjust to the actual RAM load address. Set Thumb bit.
-    uint32_t actual_pc = (func_addr - 0 /* code_base in FLM is 0 */) + layout.code_addr;
+    const uint32_t symbol_address = func_addr & ~1u;
+    if (symbol_address < layout.code_base ||
+        symbol_address >= layout.code_base + layout.code_size) {
+        ESP_LOGE(kTag, "Function 0x%08lx is outside ELF load image",
+                 (unsigned long)func_addr);
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint32_t actual_pc = layout.code_addr + (symbol_address - layout.code_base);
     actual_pc |= 1;  // Thumb mode
 
     uint32_t lr = layout.bkpt_addr | 1;  // Return to BKPT
@@ -197,6 +216,7 @@ esp_err_t call_function(const RamLayout &layout, uint32_t func_addr,
     ESP_RETURN_ON_ERROR(write_core_reg(1, r1), kTag, "R1 write failed");
     ESP_RETURN_ON_ERROR(write_core_reg(2, r2), kTag, "R2 write failed");
     ESP_RETURN_ON_ERROR(write_core_reg(3, r3), kTag, "R3 write failed");
+    ESP_RETURN_ON_ERROR(write_core_reg(9, layout.static_base), kTag, "R9 write failed");
     ESP_RETURN_ON_ERROR(write_core_reg(13, layout.stack_ptr), kTag, "SP write failed");
     ESP_RETURN_ON_ERROR(write_core_reg(14, lr), kTag, "LR write failed");
     ESP_RETURN_ON_ERROR(write_core_reg(15, actual_pc), kTag, "PC write failed");

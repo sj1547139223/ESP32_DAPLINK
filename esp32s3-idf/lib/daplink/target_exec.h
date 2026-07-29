@@ -13,7 +13,9 @@ struct RamLayout {
     uint32_t ram_base;      // Start of target SRAM
     uint32_t ram_size;      // Total SRAM size
     uint32_t code_addr;     // Where algorithm code starts (= ram_base)
+    uint32_t code_base;     // Original ELF virtual base
     uint32_t code_size;     // Size of algorithm code
+    uint32_t static_base;   // Runtime R9 value for RWPI algorithms
     uint32_t bkpt_addr;     // Address of BKPT instruction (after code)
     uint32_t stack_ptr;     // Stack pointer (grows down from here)
     uint32_t buf_addr;      // Programming data buffer address
@@ -22,7 +24,9 @@ struct RamLayout {
 
 /// Upload algorithm code to target RAM and prepare execution environment.
 /// Places BKPT at the end of code for function return detection.
-esp_err_t setup(const flm_parser::ParsedFlm &flm, uint32_t ram_base, uint32_t ram_size, RamLayout &layout);
+esp_err_t setup(const flm_parser::ParsedFlm &flm, uint32_t ram_base,
+                uint32_t ram_size, uint32_t requested_rw_base,
+                RamLayout &layout);
 
 /// Execute a function on the target.
 /// Sets R0-R3, SP, LR=BKPT, PC=func_addr, then runs until halt.

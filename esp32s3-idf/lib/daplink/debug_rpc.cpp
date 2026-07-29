@@ -3,6 +3,9 @@
 #include <cstring>
 
 #include "esp_err.h"
+#include "esp_rom_sys.h"
+#include "esp_task_wdt.h"
+#include "esp_timer.h"
 #include "target_debug.h"
 
 namespace {
@@ -141,6 +144,32 @@ Result execute_one(uint8_t command, const uint8_t *payload, size_t payload_len,
         if (payload_len != 1) return {debug_rpc::kInvalidRequest, 0};
         err = target_debug::clear_breakpoint(payload[0]);
         break;
+    case debug_rpc::kRunTo: {
+        if (payload_len != 8) return {debug_rpc::kInvalidRequest, 0};
+        const uint32_t address = get_u32(payload);
+        const uint32_t timeout_ms = get_u32(payload + 4);
+        err = target_debug::set_breakpoint(0, address);
+        if (err == ESP_OK) err = target_debug::run();
+        if (err == ESP_OK) {
+            const int64_t deadline = esp_timer_get_time() +
+                static_cast<int64_t>(timeout_ms ? timeout_ms : 30000) * 1000;
+            do {
+                uint32_t state = 0;
+                err = target_debug::read_state(state);
+                if (err != ESP_OK || (state & (1u << 17))) break;
+                esp_task_wdt_reset();
+                esp_rom_delay_us(200);
+            } while (esp_timer_get_time() <= deadline);
+            if (err == ESP_OK) {
+                uint32_t state = 0;
+                err = target_debug::read_state(state);
+                if (err == ESP_OK && !(state & (1u << 17))) err = ESP_ERR_TIMEOUT;
+            }
+        }
+        const esp_err_t clear_error = target_debug::clear_breakpoint(0);
+        if (err == ESP_OK) err = clear_error;
+        break;
+    }
     case debug_rpc::kWait32: {
         if (payload_len != 20 || out_cap < 4) return {debug_rpc::kInvalidRequest, 0};
         uint32_t last = 0;

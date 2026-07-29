@@ -6,7 +6,7 @@
 namespace debug_rpc {
 
 constexpr uint16_t kProtocolVersion = 0x0100;
-constexpr size_t kMaxPayload = 1024;
+constexpr size_t kMaxPayload = 2048;
 
 enum Command : uint8_t {
     kInfo = 0x00,
@@ -23,6 +23,7 @@ enum Command : uint8_t {
     kWriteRegisters = 0x13,
     kSetBreakpoint = 0x20,
     kClearBreakpoint = 0x21,
+    kRunTo = 0x22,
     kWait32 = 0x30,
     kExecuteBatch = 0x31,
 };

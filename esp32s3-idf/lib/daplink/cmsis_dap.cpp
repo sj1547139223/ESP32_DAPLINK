@@ -15,7 +15,7 @@
 
 namespace {
 const char *kTag = "cmsis_dap";
-constexpr size_t kMaxResponseSize = 1500;  // Support elaphureLink large packets (> 64 bytes)
+constexpr size_t kMaxResponseSize = 1500;  // Relay/DAP batch response capacity
 std::array<uint8_t, kMaxResponseSize> g_response{};
 bool g_connected = false;
 

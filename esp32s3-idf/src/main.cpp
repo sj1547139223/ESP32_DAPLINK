@@ -90,16 +90,26 @@ extern "C" void app_main(void)
 
     board_config::configure_swd_gpio();
     board_config::configure_led_gpio();
+    // Keep USB enumeration alive even when an optional service has a bad
+    // configuration. Rebooting immediately after TinyUSB starts makes Windows
+    // report VID_0000/PID_0002 (device descriptor request failed).
     ESP_ERROR_CHECK(tinyusb_driver_install(usb_descriptors::config()));
-    ESP_ERROR_CHECK(usb_cdc_bridge::init());
-    ESP_ERROR_CHECK(usb_cdc_bridge::init_rtt_cdc());
-    ESP_ERROR_CHECK(usb_msc_volume::init());
-    ESP_ERROR_CHECK(cmsis_dap::init());
-    ESP_ERROR_CHECK(rtt_reader::init());
+    vTaskDelay(pdMS_TO_TICKS(20));
 
-    // Initialize WiFi debug (reads /usb/wifi.txt, starts WiFi if configured)
-    // Must be after usb_msc_volume::init() so FAT filesystem is mounted
-    ESP_ERROR_CHECK(wifi_debug::init());
+    const auto init_optional = [](const char *name, esp_err_t result) {
+        if (result != ESP_OK) {
+            ESP_LOGE(kTag, "%s init failed: %s (0x%x); USB core remains active",
+                     name, esp_err_to_name(result), static_cast<unsigned>(result));
+        }
+    };
+    init_optional("USB CDC", usb_cdc_bridge::init());
+    init_optional("RTT CDC", usb_cdc_bridge::init_rtt_cdc());
+    init_optional("USB MSC", usb_msc_volume::init());
+    init_optional("CMSIS-DAP", cmsis_dap::init());
+    init_optional("RTT", rtt_reader::init());
+
+    // WiFi/relay is independent from the USB device controller.
+    init_optional("WiFi debug", wifi_debug::init());
 
     // RTT polling task (currently disabled — uncomment to enable)
     // xTaskCreatePinnedToCore(rtt_task, "rtt_poll", 4096, nullptr,

@@ -124,7 +124,7 @@ esp_err_t probe(TargetInfo &info)
                     info.family = Family::kCw32;
                     info.dev_id = 0;
                     info.name = "CW32 (variant auto-detected)";
-                    ESP_LOGW(kTag, "CW32-like M0/M0+ (DBGMCU_IDCODE=0), using CW32 Flash driver");
+                    ESP_LOGW(kTag, "CW32-like M0/M0+ (DBGMCU_IDCODE=0); host FLM required");
                 }
             }
         } else {
@@ -174,19 +174,19 @@ esp_err_t probe(TargetInfo &info)
                 case 0x450: info.family = Family::kStm32; info.name = "STM32H74x/H75x"; break;
                 case 0x480: info.family = Family::kStm32; info.name = "STM32H7A3/H7B3"; break;
 
-                // --- GD32F1 (compatible with STM32F1 DEV_IDs but different REV_ID) ---
+                // --- GD32F1 (shares STM32F1 DEV_IDs but has a different REV_ID) ---
                 // GD32F103 uses same DEV_ID 0x410 but REV_ID=0x1303
-                // Handled above (STM32F103), GD32 uses same Flash controller → OK
+                // Refined below for target identification only; programming always uses host FLM.
                 // But some GD32 have unique DEV_IDs:
                 case 0x430: info.family = Family::kGd32; info.name = "GD32F303 (high)"; break;
                 // GD32F303XL uses same DEV_ID 0x414 as STM32F103 high, distinguished by REV_ID below
 
-                // --- CH32F103 uses DEV_ID 0x410 same as STM32F103, Flash compatible ---
+                // --- CH32F103 uses DEV_ID 0x410 same as STM32F103 ---
                 // Distinguished by REV_ID: CH32F103 REV=0x2000
                 // We handle this below with REV_ID check
 
-                // --- APM32F1 uses DEV_ID 0x410 same as STM32F103, Flash compatible ---
-                // APM32F4 uses DEV_ID 0x413/0x419, Flash compatible with STM32F4
+                // --- APM32F1 uses DEV_ID 0x410 same as STM32F103 ---
+                // APM32F4 uses DEV_ID 0x413/0x419; REV_ID refines identification below.
 
                 // --- AGM32PF100 (M4F) ---
                 case 0x601: info.family = Family::kAgm32; info.name = "AGM32PF100"; break;

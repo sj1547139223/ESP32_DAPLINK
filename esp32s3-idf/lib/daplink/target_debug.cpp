@@ -14,6 +14,7 @@ constexpr uint32_t kDhcsr = 0xE000EDF0;
 constexpr uint32_t kDcrsr = 0xE000EDF4;
 constexpr uint32_t kDcrdr = 0xE000EDF8;
 constexpr uint32_t kAircr = 0xE000ED0C;
+constexpr uint32_t kDemcr = 0xE000EDFC;
 constexpr uint32_t kFpCtrl = 0xE0002000;
 constexpr uint32_t kFpComp0 = 0xE0002008;
 
@@ -26,6 +27,7 @@ constexpr uint32_t kRegReady = 1u << 16;
 constexpr uint32_t kIsHalted = 1u << 17;
 constexpr uint32_t kAircrKey = 0x05FA0000;
 constexpr uint32_t kSysResetReq = 1u << 2;
+constexpr uint32_t kVectorCatchCoreReset = 1u << 0;
 
 class SwdGuard {
 public:
@@ -57,6 +59,45 @@ esp_err_t write32_unlocked(uint32_t address, uint32_t value)
     if (r.error != ESP_OK) return r.error;
     r = swd::write_ap(0x0C, value);
     return r.error;
+}
+
+esp_err_t read_aligned_block_unlocked(uint32_t address, uint8_t *data,
+                                      size_t length)
+{
+    if ((address & 3u) || (length & 3u)) return ESP_ERR_INVALID_ARG;
+    // MEM-AP CSW AddrInc=Single. TAR auto-increment wraps at a 1 KiB
+    // boundary, so restart the posted-read pipeline at each boundary.
+    auto transfer = swd::write_dp(0x08, 0);
+    if (transfer.error != ESP_OK) return transfer.error;
+    transfer = swd::write_ap(0x00, 0x23000012);
+    if (transfer.error != ESP_OK) return transfer.error;
+
+    size_t done = 0;
+    while (done < length) {
+        const uint32_t current = address + static_cast<uint32_t>(done);
+        const size_t boundary = 1024u - (current & 1023u);
+        const size_t chunk = std::min(length - done, boundary);
+        const size_t words = chunk / 4;
+        transfer = swd::write_ap(0x04, current);
+        if (transfer.error != ESP_OK) return transfer.error;
+
+        // First AP read starts the posted transaction. Each following AP read
+        // returns the preceding word; DP RDBUFF returns the final word.
+        transfer = swd::raw_transfer(true, true, 0x0C, 0);
+        if (transfer.error != ESP_OK) return transfer.error;
+        for (size_t word = 0; word + 1 < words; ++word) {
+            transfer = swd::raw_transfer(true, true, 0x0C, 0);
+            if (transfer.error != ESP_OK) return transfer.error;
+            const uint32_t value = transfer.value;
+            std::memcpy(data + done + word * 4, &value, sizeof(value));
+        }
+        transfer = swd::read_dp(0x0C);
+        if (transfer.error != ESP_OK) return transfer.error;
+        std::memcpy(data + done + (words - 1) * 4,
+                    &transfer.value, sizeof(transfer.value));
+        done += chunk;
+    }
+    return ESP_OK;
 }
 
 esp_err_t wait_bits_unlocked(uint32_t address, uint32_t mask, uint32_t expected,
@@ -140,7 +181,12 @@ esp_err_t run()
 {
     SwdGuard guard;
     esp_err_t err = prepare_mem_ap();
-    return err == ESP_OK ? write32_unlocked(kDhcsr, kDhcsrKey | kDebugEnable) : err;
+    if (err != ESP_OK) return err;
+    // C_MASKINTS may only change while C_HALT stays set, so drop it in a
+    // separate write before releasing the core.
+    err = write32_unlocked(kDhcsr, kDhcsrKey | kDebugEnable | kHalt);
+    if (err != ESP_OK) return err;
+    return write32_unlocked(kDhcsr, kDhcsrKey | kDebugEnable);
 }
 
 esp_err_t step(uint32_t timeout_ms)
@@ -148,11 +194,19 @@ esp_err_t step(uint32_t timeout_ms)
     SwdGuard guard;
     esp_err_t err = prepare_mem_ap();
     if (err != ESP_OK) return err;
-    // Mask interrupts during the instruction so stepping remains deterministic.
-    err = write32_unlocked(kDhcsr, kDhcsrKey | kDebugEnable | kStep | kMaskInterrupts);
+    // Mask interrupts during the instruction so stepping remains
+    // deterministic. C_MASKINTS must be set while C_HALT is still asserted;
+    // changing both in one write is architecturally unpredictable.
+    err = write32_unlocked(kDhcsr, kDhcsrKey | kDebugEnable | kHalt | kMaskInterrupts);
+    if (err != ESP_OK) return err;
+    err = write32_unlocked(kDhcsr, kDhcsrKey | kDebugEnable | kMaskInterrupts | kStep);
     if (err != ESP_OK) return err;
     uint32_t state = 0;
-    return wait_bits_unlocked(kDhcsr, kIsHalted, kIsHalted, timeout_ms, 50, state);
+    err = wait_bits_unlocked(kDhcsr, kIsHalted, kIsHalted, timeout_ms, 50, state);
+    // Re-halted: clear C_MASKINTS again so a later resume runs with
+    // interrupts enabled.
+    write32_unlocked(kDhcsr, kDhcsrKey | kDebugEnable | kHalt);
+    return err;
 }
 
 esp_err_t reset(bool halt_after_reset)
@@ -160,16 +214,35 @@ esp_err_t reset(bool halt_after_reset)
     SwdGuard guard;
     esp_err_t err = prepare_mem_ap();
     if (err != ESP_OK) return err;
+
+    uint32_t saved_demcr = 0;
     if (halt_after_reset) {
-        err = write32_unlocked(kDhcsr, kDhcsrKey | kDebugEnable | kHalt);
+        // C_HALT is not retained reliably across SYSRESETREQ. Use Cortex-M
+        // reset vector catch so the core halts before user reset code can
+        // start watchdogs or reconfigure flash/clocks.
+        err = read32_unlocked(kDemcr, saved_demcr);
         if (err != ESP_OK) return err;
+        err = write32_unlocked(kDemcr, saved_demcr | kVectorCatchCoreReset);
+        if (err != ESP_OK) return err;
+        err = write32_unlocked(kDhcsr, kDhcsrKey | kDebugEnable);
+        if (err != ESP_OK) {
+            write32_unlocked(kDemcr, saved_demcr);
+            return err;
+        }
     }
+
     err = write32_unlocked(kAircr, kAircrKey | kSysResetReq);
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) {
+        if (halt_after_reset) write32_unlocked(kDemcr, saved_demcr);
+        return err;
+    }
     esp_rom_delay_us(10000);
     if (!halt_after_reset) return ESP_OK;
+
     uint32_t state = 0;
-    return wait_bits_unlocked(kDhcsr, kIsHalted, kIsHalted, 500, 100, state);
+    err = wait_bits_unlocked(kDhcsr, kIsHalted, kIsHalted, 500, 100, state);
+    const esp_err_t clear_result = write32_unlocked(kDemcr, saved_demcr);
+    return err != ESP_OK ? err : clear_result;
 }
 
 esp_err_t read_state(uint32_t &dhcsr)
@@ -185,6 +258,8 @@ esp_err_t read_memory(uint32_t address, uint8_t *data, size_t length)
     SwdGuard guard;
     esp_err_t err = prepare_mem_ap();
     if (err != ESP_OK) return err;
+    if (((address | static_cast<uint32_t>(length)) & 3u) == 0)
+        return read_aligned_block_unlocked(address, data, length);
     size_t done = 0;
     while (done < length) {
         const uint32_t word_addr = (address + done) & ~3u;

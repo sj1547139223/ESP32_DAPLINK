@@ -1,42 +1,42 @@
-# ESP-DAP Keil AGDI driver
+﻿# Keil µVision AGDI Driver
 
-This DLL maps Keil AGDI operations to the high-level RPC endpoint exposed by
-`DAPLinkTool` on `127.0.0.1:3244`. Memory blocks, complete register sets and
-run-control operations cross the WAN as single high-level requests.
+`EspDapAgdi.dll` 是 32 位 µVision Debug Driver，负责把 Keil 的下载与调试操作转换为 Remote Debug RPC。
 
-## Build
+## 功能
 
-Use an x86 Visual Studio developer prompt because current µVision is a 32-bit
-process and loads 32-bit target driver DLLs.
+- USB、局域网直连和公网中继三种连接模式
+- 设置 IP、端口、配对码及连接状态测试
+- Reset、Halt、Run、Step、寄存器、内存和硬件断点
+- 从当前 µVision 工程自动选择 Pack FLM
+- 上传 FLM 元数据和算法缓存，执行 `FLASH_BEGIN / DATA / END`
+- Erase、Programming、Verify 真实进度与取消联动
+- 公网转发客户端内置于 DLL
 
-```bat
-cmake -S . -B build -A Win32
-cmake --build build --config Release
+## 构建
+
+需要 Visual Studio/LLVM 的 x86 MSVC 工具链：
+
+```powershell
+.\build-x86.bat
 ```
 
-This repository also provides `build-x86.bat`, which uses `clang-cl` and writes
-the ready-to-install DLL to `dist\EspDapAgdi.dll`.
+输出文件：`dist/EspDapAgdi.dll`
 
-The result is `build\Release\EspDapAgdi.dll`.
+## 验证
 
-## Install in µVision
+```powershell
+.\validate-local.bat
+.\validate-uvision-flm.bat "PATH\PROJECT.uvprojx"
+```
 
-1. Copy the DLL to `<Keil>\ARM\ESP-DAP\EspDapAgdi.dll`.
-2. Add the next unused `TDRVn` entry under `[ARM]` in `<Keil>\TOOLS.INI`:
+验证脚本和 Mock 服务位于 `tools/`，构建产生的 `build/` 与 `dist/` 不提交 Git。
 
-   ```ini
-   TDRV9=ESP-DAP\EspDapAgdi.dll (ESP-DAP Network Debugger)
-   ```
+## 安装
 
-3. Start DAPLinkTool, connect/pair the ESP32 and verify that the log contains
-   `Debug RPC ready: 127.0.0.1:3244`.
-4. Select **ESP-DAP Network Debugger** in µVision's target Debug settings.
+将 DLL 复制到 Keil 驱动目录，例如：
 
-The driver implements memory, core registers, reset, halt, run, instruction
-step and FPB execution breakpoints. Flash download should use the existing
-DAPLinkTool after-build remote-flash command so the FLM runs beside the SWD
-link rather than as many AGDI memory writes.
+```text
+F:\Keil_v5\ARM\ESP-DAP\EspDapAgdi.dll
+```
 
-The ABI declarations in `agdi_compat.h` follow Keil Application Note 173. If a
-particular MDK build ships a newer AGDI header, compare its packed structures
-before deployment and replace this compatibility header if required.
+覆盖 DLL 后完整退出并重新启动 µVision。

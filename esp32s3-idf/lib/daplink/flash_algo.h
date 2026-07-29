@@ -6,36 +6,41 @@
 
 #include "esp_err.h"
 #include "hex_parser.h"
-#include "target_probe.h"
 
 namespace flash_algo {
 
-struct SelectionResult {
-    const char *algorithm_name = "unknown";
-    target_probe::Family family = target_probe::Family::kUnknown;
+constexpr uint32_t kPhaseErase = 1u << 0;
+constexpr uint32_t kPhaseProgram = 1u << 1;
+constexpr uint32_t kPhaseVerify = 1u << 2;
+constexpr uint32_t kPhaseReset = 1u << 3;
+// Status-only progress phases; these are not FLASH_BEGIN execution flags.
+constexpr uint32_t kProgressPreparing = 0x100u;
+constexpr uint32_t kProgressLoadingFlm = 0x200u;
+constexpr uint32_t kAllProgrammingPhases = kPhaseErase | kPhaseProgram | kPhaseVerify;
+
+using ProgressCallback = bool (*)(uint32_t phase, uint32_t address,
+                                  uint32_t completed, uint32_t total,
+                                  void *context);
+
+struct ExecutionConfig {
+    uint32_t ram_base = 0x20000000;
+    uint32_t ram_size = 0;
+    // Absolute runtime R9. 0xFFFFFFFF derives it from the FLM PrgData symbol.
+    uint32_t rw_base = 0xFFFFFFFFu;
+    uint32_t clock_hz = 0;
+    uint32_t phase_flags = kAllProgrammingPhases;
+    ProgressCallback progress = nullptr;
+    void *progress_context = nullptr;
 };
 
-SelectionResult select_algorithm(const hex_parser::ParsedHexImage &image, const target_probe::TargetInfo &target);
-esp_err_t program_target(const SelectionResult &selection,
-                         const target_probe::TargetInfo &target,
-                         const std::vector<hex_parser::Segment> &segments);
-
-/// Program target using an FLM flash algorithm file.
-/// @param flm_path  Path to the .FLM file on the filesystem
-/// @param target    Target info (must be probed first)
-/// @param segments  Data segments from hex parser
-/// @param ram_base  Target SRAM base address (e.g., 0x20000000)
-/// @param ram_size  Target SRAM size in bytes
+/// Program a target exclusively with a host/USB supplied FLM.
 esp_err_t program_with_flm(const char *flm_path,
-                           const target_probe::TargetInfo &target,
                            const std::vector<hex_parser::Segment> &segments,
-                           uint32_t ram_base, uint32_t ram_size);
+                           const ExecutionConfig &config);
 
-/// Program target using an FLM flash algorithm already loaded in memory
-/// (e.g., received from the PC tool over the WiFi flash channel).
+/// Program with an FLM blob received through the remote algorithm cache.
 esp_err_t program_with_flm_blob(const uint8_t *flm_data, size_t flm_size,
-                                const target_probe::TargetInfo &target,
                                 const std::vector<hex_parser::Segment> &segments,
-                                uint32_t ram_base, uint32_t ram_size);
+                                const ExecutionConfig &config);
 
 } // namespace flash_algo

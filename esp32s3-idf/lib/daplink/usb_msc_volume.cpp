@@ -180,6 +180,34 @@ std::string find_flm_file()
     return result;
 }
 
+flash_algo::ExecutionConfig load_flm_config()
+{
+    flash_algo::ExecutionConfig config{};
+    config.ram_base = kDefaultRamBase;
+    config.ram_size = kDefaultRamSize;
+    config.phase_flags = flash_algo::kAllProgrammingPhases | flash_algo::kPhaseReset;
+    const std::string path = join_path(kAlgoDir, "flm.cfg");
+    FILE *file = fopen(path.c_str(), "r");
+    if (!file) return config;
+
+    char line[160];
+    while (fgets(line, sizeof(line), file)) {
+        char *separator = strchr(line, '=');
+        if (!separator) continue;
+        *separator++ = '\0';
+        char *end = separator + strlen(separator);
+        while (end > separator && (end[-1] == '\r' || end[-1] == '\n' || end[-1] == ' '))
+            *--end = '\0';
+        const uint32_t value = static_cast<uint32_t>(strtoul(separator, nullptr, 0));
+        if (strcmp(line, "ram_base") == 0) config.ram_base = value;
+        else if (strcmp(line, "ram_size") == 0) config.ram_size = value;
+        else if (strcmp(line, "rw_base") == 0) config.rw_base = value;
+        else if (strcmp(line, "clock_hz") == 0) config.clock_hz = value;
+    }
+    fclose(file);
+    return config;
+}
+
 esp_err_t init()
 {
     ESP_RETURN_ON_ERROR(mount_partition(), kTag, "mount partition failed");
@@ -282,50 +310,43 @@ void scan_and_process_once()
 
         target_probe::TargetInfo target;
         if (target_probe::probe(target) != ESP_OK) {
-            ESP_LOGE(kTag, "Target probe failed");
-            write_status_files("PROBE FAILED", "Unable to probe target over SWD.\n", false);
+            ESP_LOGE(kTag, "Target connection failed");
+            write_status_files("CONNECT FAILED", "Unable to connect to target over SWD.\n", false);
             continue;
         }
 
-        const flash_algo::SelectionResult selection = flash_algo::select_algorithm(image, target);
-        board_config::set_activity_state(board_config::ActivityState::kProgramming);
-        esp_err_t prog_err = flash_algo::program_target(selection, target, image.segments);
-
-        // If built-in algorithm failed or unsupported, try FLM file
-        if (prog_err != ESP_OK) {
-            std::string flm_path = find_flm_file();
-            if (!flm_path.empty()) {
-                ESP_LOGI(kTag, "Built-in algorithm failed, trying FLM: %s", flm_path.c_str());
-                // Determine RAM size based on known devices
-                uint32_t ram_size = kDefaultRamSize;
-                uint32_t dev = target.dev_id;
-                // STM32G4: 32-128KB SRAM
-                if (dev == 0x468 || dev == 0x469 || dev == 0x479) ram_size = 32 * 1024;
-                // STM32F1: 20-96KB SRAM
-                else if (dev == 0x410 || dev == 0x414) ram_size = 20 * 1024;
-                // STM32F4: 128-256KB SRAM
-                else if (dev == 0x413 || dev == 0x431 || dev == 0x441) ram_size = 64 * 1024;
-
-                prog_err = flash_algo::program_with_flm(flm_path.c_str(), target,
-                                                         image.segments, kDefaultRamBase, ram_size);
-            }
+        const std::string flm_path = find_flm_file();
+        if (flm_path.empty()) {
+            ESP_LOGE(kTag, "Dynamic FLM is required in /usb/algo");
+            write_status_files(
+                "FLM REQUIRED",
+                "Copy the selected Keil .FLM and optional flm.cfg into /algo.\n",
+                false);
+            continue;
         }
-
+        const flash_algo::ExecutionConfig config = load_flm_config();
+        board_config::set_activity_state(board_config::ActivityState::kProgramming);
+        const esp_err_t prog_err = flash_algo::program_with_flm(
+            flm_path.c_str(), image.segments, config);
         board_config::set_activity_state(board_config::ActivityState::kIdle);
+
         if (prog_err != ESP_OK) {
-            ESP_LOGE(kTag, "Programming failed: %s", esp_err_to_name(prog_err));
-            write_status_files("PROGRAM FAILED",
-                               std::string("Algorithm: ") + selection.algorithm_name + "\nTarget: " + target.name + "\n",
-                               false);
+            ESP_LOGE(kTag, "Dynamic FLM programming failed: %s", esp_err_to_name(prog_err));
+            write_status_files(
+                "PROGRAM FAILED",
+                std::string("FLM: ") + flm_path + "\nTarget: " + target.name +
+                    "\nError: " + esp_err_to_name(prog_err) + "\n",
+                false);
             continue;
         }
 
         ESP_LOGI(kTag, "Programming succeeded! Deleting hex files.");
         delete_hex_files();
-        write_status_files("PROGRAM OK",
-                           std::string("Target family: ") + target_probe::family_name(selection.family) +
-                               "\nAlgorithm: " + selection.algorithm_name + "\nFile: " + entry->d_name + "\n",
-                           true);
+        write_status_files(
+            "PROGRAM OK",
+            std::string("Target: ") + target.name + "\nFLM: " + flm_path +
+                "\nFile: " + entry->d_name + "\n",
+            true);
         break;
     }
 
