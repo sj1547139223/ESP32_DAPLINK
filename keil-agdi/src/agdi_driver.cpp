@@ -328,6 +328,59 @@ bool ensure_flash_connected()
     return true;
 }
 
+
+uint32_t active_vector_base(uint32_t fallback = 0x08000000u)
+{
+    const esp_dap::DriverSettings settings = esp_dap::load_driver_settings();
+    if (!settings.automatic_algorithm && settings.flash_start)
+        return settings.flash_start;
+    std::vector<esp_dap::ProjectFlashAlgorithm> algorithms;
+    std::string error;
+    if (esp_dap::resolve_active_project_flash(algorithms, error) &&
+        !algorithms.empty() && algorithms.front().flash_start)
+        return algorithms.front().flash_start;
+    trace("RESET_VECTOR project lookup fallback=0x%08lX error=%s",
+          static_cast<unsigned long>(fallback), error.c_str());
+    return fallback;
+}
+
+bool restore_user_reset_vector(uint32_t vector_base, bool run_after)
+{
+    uint8_t vectors[8]{};
+    if (!g_transport.read_memory(vector_base, vectors, sizeof(vectors))) {
+        trace("RESET_VECTOR read failed base=0x%08lX", static_cast<unsigned long>(vector_base));
+        return false;
+    }
+    const uint32_t initial_sp = uint32_t(vectors[0]) | (uint32_t(vectors[1]) << 8) |
+        (uint32_t(vectors[2]) << 16) | (uint32_t(vectors[3]) << 24);
+    const uint32_t reset_pc = uint32_t(vectors[4]) | (uint32_t(vectors[5]) << 8) |
+        (uint32_t(vectors[6]) << 16) | (uint32_t(vectors[7]) << 24);
+    if (!initial_sp || initial_sp == 0xFFFFFFFFu || !(reset_pc & 1u) ||
+        reset_pc == 0xFFFFFFFFu) {
+        trace("RESET_VECTOR invalid base=0x%08lX sp=0x%08lX pc=0x%08lX",
+              static_cast<unsigned long>(vector_base), static_cast<unsigned long>(initial_sp),
+              static_cast<unsigned long>(reset_pc));
+        return false;
+    }
+
+    // VTOR is optional on some M0 targets; register restoration is authoritative.
+    const uint8_t vtor[4] = {static_cast<uint8_t>(vector_base),
+        static_cast<uint8_t>(vector_base >> 8), static_cast<uint8_t>(vector_base >> 16),
+        static_cast<uint8_t>(vector_base >> 24)};
+    const bool vtor_ok = g_transport.write_memory(0xE000ED08u, vtor, sizeof(vtor));
+    std::unordered_map<unsigned, uint32_t> registers{
+        {13, initial_sp}, {15, reset_pc}, {16, 0x01000000u}};
+    if (!g_transport.write_registers(registers)) {
+        trace("RESET_VECTOR register restore failed base=0x%08lX", static_cast<unsigned long>(vector_base));
+        return false;
+    }
+    g_last_halt_pc.store(reset_pc & ~1u);
+    if (g_current_pc) *g_current_pc = reset_pc & ~1u;
+    trace("RESET_VECTOR restored base=0x%08lX sp=0x%08lX pc=0x%08lX vtor=%u run=%u",
+          static_cast<unsigned long>(vector_base), static_cast<unsigned long>(initial_sp),
+          static_cast<unsigned long>(reset_pc), vtor_ok ? 1u : 0u, run_after ? 1u : 0u);
+    return !run_after || g_transport.run();
+}
 bool read_algorithm_manifest(esp_dap::AlgorithmMetadata &metadata,
                              uint32_t &clock_hz,
                              std::vector<uint8_t> &algorithm,
@@ -791,7 +844,7 @@ bool upload_flash_image(FLASHPARM &flash)
         trace("FLASH_END failed error=%s", g_flash_transport.last_error().c_str());
         return false;
     }
-    const bool verified = result.state == 2 && result.total == total &&
+    bool verified = result.state == 2 && result.total == total &&
                           result.crc32 == crc && result.verify_ok == 1 &&
                           result.sha256 == sha;
     if (verified) {
@@ -815,6 +868,15 @@ bool upload_flash_image(FLASHPARM &flash)
         sprintf_s(elapsed_status, "Download %.3f s",
                   static_cast<double>(elapsed_ms) / 1000.0);
         keil_status_message(elapsed_status);
+    }
+    if (verified && (phase_flags & 8u)) {
+        const bool connected = ensure_connected();
+        bool reset_run = connected && g_transport.reset(true) &&
+                         restore_user_reset_vector(flash.start, true);
+        if (!reset_run && connected) reset_run = g_transport.reset(false);
+        trace("FLASH_RESET_RUN result=%u vector=0x%08lX",
+              reset_run ? 0u : 1u, static_cast<unsigned long>(flash.start));
+        verified = reset_run;
     }
     trace("FLASH_END result state=%lu total=%lu crc32=0x%08lX verify_ok=%lu verified=%u",
           static_cast<unsigned long>(result.state),
@@ -1198,8 +1260,10 @@ extern "C" __declspec(dllexport) U32 __cdecl AG_Init(U16 nCode, void *vp)
                       static_cast<unsigned long>(dhcsr));
                 ok = g_transport.reset(true);
             }
-            trace("AG_RESET result=%u prewarm=%u", ok ? 0u : 1u,
-                  prewarm_available ? 1u : 0u);
+            bool vector_restored = false;
+            if (ok) vector_restored = restore_user_reset_vector(active_vector_base(), false);
+            trace("AG_RESET result=%u prewarm=%u vector=%u", ok ? 0u : 1u,
+                  prewarm_available ? 1u : 0u, vector_restored ? 1u : 0u);
             return ok ? kSuccess : kFailure;
         }
         if (item == AG_UNINIT) {
