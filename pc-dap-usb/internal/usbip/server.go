@@ -203,6 +203,19 @@ type dapRespSlot struct {
 	hid  bool
 	resp []byte
 	err  error
+
+	// Guarded by attachedSession.mu.
+	abandoned  bool // the read waiting for this response was cancelled
+	delivering bool // an IN URB has been taken for it
+}
+
+func (s *dapRespSlot) isDone() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *dapRespSlot) complete(resp []byte, err error) {
@@ -295,8 +308,43 @@ func (sess *attachedSession) enqueue(q *urbQueue, hdr URBHeader, data []byte) {
 	defer sess.mu.Unlock()
 	sess.pending[hdr.SeqNum] = u
 	if q != nil {
+		switch {
+		case q == &sess.in:
+			// Reading again reclaims a response whose read was cancelled.
+			if i := slices.IndexFunc(sess.respQ, func(s *dapRespSlot) bool { return s.abandoned }); i >= 0 {
+				sess.respQ[i].abandoned = false
+			}
+		case q == &sess.out && !u.isAbort():
+			sess.dropAbandonedLocked()
+		}
 		q.items = append(q.items, u)
 		q.signal()
+	}
+}
+
+// A debugger that cancels a read and sends another command has given up on that
+// response. Keeping it would answer every later command with the previous reply,
+// which is how one network stall breaks a whole debug session.
+func (sess *attachedSession) dropAbandonedLocked() {
+	before := len(sess.respQ)
+	sess.respQ = slices.DeleteFunc(sess.respQ, func(s *dapRespSlot) bool { return s.abandoned })
+	if n := before - len(sess.respQ); n > 0 {
+		sess.server.logf("usbip: discarded %d late DAP reply the debugger stopped waiting for", n)
+		sess.in.signal()
+	}
+}
+
+// abandonReadLocked marks the response the n-th queued read was waiting for.
+func (sess *attachedSession) abandonReadLocked(n int) {
+	for _, slot := range sess.respQ {
+		if slot.abandoned || slot.delivering {
+			continue
+		}
+		if n == 0 {
+			slot.abandoned = true
+			return
+		}
+		n--
 	}
 }
 
@@ -324,6 +372,9 @@ func (sess *attachedSession) handleUnlink(hdr URBHeader) {
 		if q := u.queue; q != nil {
 			if i := slices.Index(q.items, u); i >= 0 {
 				q.items = slices.Delete(q.items, i, i+1)
+				if q == &sess.in {
+					sess.abandonReadLocked(i)
+				}
 				q.signal()
 			}
 		}
@@ -505,12 +556,14 @@ func (sess *attachedSession) dapInLoop() {
 		}
 
 		sess.mu.Lock()
-		if len(sess.in.items) == 0 {
+		// The head may have changed while waiting, if an abandoned reply was dropped.
+		if len(sess.in.items) == 0 || len(sess.respQ) == 0 || !sess.respQ[0].isDone() {
 			sess.mu.Unlock()
 			continue
 		}
 		u := sess.in.pop()
 		slot := sess.respQ[0]
+		slot.delivering = true
 		sess.mu.Unlock()
 
 		status := StatusOK
@@ -525,15 +578,20 @@ func (sess *attachedSession) dapInLoop() {
 			}
 		}
 		n := min(uint32(len(resp)), u.hdr.TransferBufferLength)
-		if !sess.complete(u, status, n, resp[:n]) {
+		sent := sess.complete(u, status, n, resp[:n])
+		sess.mu.Lock()
+		slot.delivering = false
+		if !sent {
+			slot.abandoned = true
+			sess.mu.Unlock()
 			continue
 		}
 		if int(n) < len(resp) {
 			// WinUSB can split a single DAP response over multiple IN URBs.
 			slot.resp = resp[n:]
+			sess.mu.Unlock()
 			continue
 		}
-		sess.mu.Lock()
 		sess.respQ[0] = nil
 		sess.respQ = sess.respQ[1:]
 		sess.mu.Unlock()

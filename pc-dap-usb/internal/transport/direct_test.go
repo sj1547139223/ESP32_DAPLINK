@@ -22,7 +22,7 @@ func TestDirectPathAdmissionAndLoss(t *testing.T) {
 			probe: func(context.Context) (pathObservation, error) {
 				direct := samples[calls]
 				calls++
-				return pathObservation{direct: direct, summary: "test observation"}, nil
+				return pathObservation{direct: direct, relayed: !direct, summary: "test observation"}, nil
 			},
 			dialTCP: func(context.Context) (net.Conn, error) {
 				if calls != 4 {
@@ -57,6 +57,73 @@ func TestDirectPathAdmissionAndLoss(t *testing.T) {
 			t.Fatalf("got %d probes", calls)
 		}
 	})
+}
+
+func TestDirectPathMissedProbes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// Monitor observations after admission: d direct, m no answer, r relay.
+		script   string
+		closedAt time.Duration
+	}{
+		{"three misses", "mmm", 15 * time.Second},
+		{"reply resets the count", "mmdmmm", 27 * time.Second},
+		{"relay after a miss", "mr", 7 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, peer := net.Pipe()
+				defer peer.Close()
+				calls := 0
+				script := "ddd" + tc.script
+				p := directPath{interval: 2 * time.Second, timeout: 3 * time.Second, logf: t.Logf,
+					probe: func(ctx context.Context) (pathObservation, error) {
+						if calls >= len(script) {
+							t.Error("probed after the stream should have closed")
+							return pathObservation{relayed: true}, nil
+						}
+						step := script[calls]
+						calls++
+						if step == 'm' {
+							<-ctx.Done()
+							return pathObservation{}, ctx.Err()
+						}
+						return pathObservation{direct: step == 'd', relayed: step == 'r'}, nil
+					},
+					dialTCP: func(context.Context) (net.Conn, error) { return client, nil },
+				}
+				conn, err := p.dial(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				start := time.Now()
+				got := make(chan error, 1)
+				go func() {
+					var b [1]byte
+					if _, err := io.ReadFull(peer, b[:]); err != nil {
+						got <- err
+						return
+					}
+					_, err := peer.Read(b[:])
+					got <- err
+				}()
+				time.Sleep(tc.closedAt - time.Second)
+				if _, err := conn.Write([]byte{42}); err != nil {
+					t.Fatalf("stream unusable before %v: %v", tc.closedAt, err)
+				}
+				if err := <-got; !errors.Is(err, io.EOF) {
+					t.Fatalf("expected peer close, got %v", err)
+				}
+				if d := time.Since(start); d != tc.closedAt {
+					t.Fatalf("closed after %v, want %v", d, tc.closedAt)
+				}
+				if calls != len(script) {
+					t.Fatalf("got %d probes, want %d", calls, len(script))
+				}
+			})
+		})
+	}
 }
 
 func TestDirectPathUnavailable(t *testing.T) {

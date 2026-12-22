@@ -158,9 +158,9 @@ func probePath(ctx context.Context, client *tailcat.Client) (pathObservation, er
 	lat := time.Duration(res.LatencySeconds * float64(time.Second)).Round(time.Millisecond)
 	switch {
 	case res.DERPRegionID != 0:
-		return pathObservation{summary: fmt.Sprintf("DERP relay (region=%d %s) RTT=%v", res.DERPRegionID, res.DERPRegionCode, lat)}, nil
+		return pathObservation{relayed: true, summary: fmt.Sprintf("DERP relay (region=%d %s) RTT=%v", res.DERPRegionID, res.DERPRegionCode, lat)}, nil
 	case res.PeerRelay != "":
-		return pathObservation{summary: fmt.Sprintf("peer relay (%s) RTT=%v", res.PeerRelay, lat)}, nil
+		return pathObservation{relayed: true, summary: fmt.Sprintf("peer relay (%s) RTT=%v", res.PeerRelay, lat)}, nil
 	case res.Endpoint != "":
 		return pathObservation{direct: true, summary: fmt.Sprintf("P2P UDP direct (%s) RTT=%v", res.Endpoint, lat)}, nil
 	default:

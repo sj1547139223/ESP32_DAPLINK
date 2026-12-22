@@ -17,8 +17,16 @@ type directPath struct {
 }
 
 type pathObservation struct {
-	direct  bool
-	summary string
+	direct, relayed bool
+	summary         string
+}
+
+// A probe on a trusted direct path is a single UDP packet without retransmission,
+// so one lost packet times it out. Only an observed relay is proof of fallback.
+const maxMissedProbes = 3
+
+func (p *directPath) grace() time.Duration {
+	return maxMissedProbes * (p.interval + p.timeout)
 }
 
 func (p *directPath) sample(ctx context.Context) pathObservation {
@@ -77,7 +85,7 @@ func (p *directPath) dial(ctx context.Context) (net.Conn, error) {
 	}
 	life, cancel := context.WithCancel(context.Background())
 	guarded := &directConn{Conn: conn, cancel: cancel}
-	expires := time.Now().Add(p.interval + p.timeout)
+	expires := time.Now().Add(p.grace())
 	if err := conn.SetDeadline(expires); err != nil {
 		guarded.Close()
 		return nil, err
@@ -101,7 +109,7 @@ func (p *directPath) watch(ctx context.Context, conn *directConn, expires time.T
 		if ctx.Err() != nil {
 			return
 		}
-		if !path.direct {
+		if path.relayed {
 			conn.Close()
 			p.logf("tailcat: closed DAP stream after path probe: %s", path.summary)
 			return
@@ -109,10 +117,14 @@ func (p *directPath) watch(ctx context.Context, conn *directConn, expires time.T
 		now := time.Now()
 		if !now.Before(expires) {
 			conn.Close()
-			p.logf("tailcat: closed DAP stream after the last direct observation expired")
+			p.logf("tailcat: closed DAP stream after the last direct observation expired: %s", path.summary)
 			return
 		}
-		expires = now.Add(p.interval + p.timeout)
+		if !path.direct {
+			p.logf("tailcat: no direct probe answer, keeping DAP stream: %s", path.summary)
+			continue
+		}
+		expires = now.Add(p.grace())
 		if err := conn.SetDeadline(expires); err != nil {
 			conn.Close()
 			p.logf("tailcat: closed DAP stream after deadline error: %v", err)

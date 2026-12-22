@@ -1,5 +1,6 @@
 #include "dap_mux_server.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include "board_config.h"
 #include "cmsis_dap.h"
 #include "driver/uart.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_timer.h"
@@ -109,7 +111,13 @@ uint8_t g_tx_buf[4096];
 size_t g_tx_len = 0;
 int64_t g_last_tx_progress = 0;
 uint8_t g_uart_buf[256];
-uint8_t g_uart_tx[4096];
+// Serial bursts are absorbed here so that DAP commands and keepalive pings queued
+// behind them on the same TCP stream are not held up by the baud rate.
+constexpr size_t kUartTxBurstSize = 1024 * 1024;
+uint8_t g_uart_tx_internal[4096];
+uint8_t *g_uart_tx = g_uart_tx_internal;
+size_t g_uart_tx_size = sizeof(g_uart_tx_internal);
+size_t g_uart_tx_head = 0;
 size_t g_uart_tx_len = 0;
 
 bool retryable()
@@ -234,12 +242,11 @@ bool flush_uart_tx()
     if (!g_uart_tx_len) return true;
     // uart_write_bytes can block for seconds at a low baud rate.
     const int n = uart_tx_chars(board_config::kBridgeUart,
-                                reinterpret_cast<const char *>(g_uart_tx), g_uart_tx_len);
+                                reinterpret_cast<const char *>(g_uart_tx + g_uart_tx_head),
+                                std::min(g_uart_tx_len, g_uart_tx_size - g_uart_tx_head));
     if (n < 0) return false;
-    if (n > 0) {
-        g_uart_tx_len -= n;
-        if (g_uart_tx_len) std::memmove(g_uart_tx, g_uart_tx + n, g_uart_tx_len);
-    }
+    g_uart_tx_head = (g_uart_tx_head + n) % g_uart_tx_size;
+    g_uart_tx_len -= n;
     return true;
 }
 
@@ -294,12 +301,16 @@ bool handle_frame(uint8_t channel, uint8_t flags, const uint8_t *payload, uint16
         return true;
     }
 
-    case kChUartData:
+    case kChUartData: {
         if (!g_client_uart_enabled || !len) return true;
-        if (g_uart_tx_len + len > sizeof(g_uart_tx)) return false;
-        std::memcpy(g_uart_tx + g_uart_tx_len, payload, len);
+        if (g_uart_tx_len + len > g_uart_tx_size) return false;
+        const size_t tail = (g_uart_tx_head + g_uart_tx_len) % g_uart_tx_size;
+        const size_t first = std::min<size_t>(len, g_uart_tx_size - tail);
+        std::memcpy(g_uart_tx + tail, payload, first);
+        std::memcpy(g_uart_tx, payload + first, len - first);
         g_uart_tx_len += len;
         return flush_uart_tx();
+    }
 
     case kChUartCtrl:
         if (g_client_uart_enabled && len == 7) {
@@ -335,6 +346,16 @@ bool drain_rx_frames()
         }
         const size_t total = kHeaderSize + payload_len;
         if (g_rx_len - consumed < total) {
+            break;
+        }
+        // The UART drains at the baud rate. Keep the frame until it fits so TCP
+        // flow control slows the sender instead of the session being dropped.
+        if (channel == kChUartData && g_client_uart_enabled &&
+            g_uart_tx_len + payload_len > g_uart_tx_size) {
+            break;
+        }
+        // Data queued ahead of a line coding change must leave at the old baud rate.
+        if (channel == kChUartCtrl && g_uart_tx_len) {
             break;
         }
         if (!handle_frame(channel, flags, p + kHeaderSize, payload_len)) {
@@ -621,11 +642,15 @@ void dap_mux_task(void *)
             add_fd(g_candidate.fd);
         }
         add_fd(g_discover_fd);
-        add_fd(g_client_fd);
+        // A full buffer is waiting for UART space; recv() of zero bytes would look like EOF.
+        if (g_rx_len < sizeof(g_rx_buf)) add_fd(g_client_fd);
         add_fd(g_wake_fd);
         fd_set wfds;
         FD_ZERO(&wfds);
-        if (g_tx_len) FD_SET(g_client_fd, &wfds);
+        if (g_tx_len) {
+            FD_SET(g_client_fd, &wfds);
+            if (g_client_fd > max_fd) max_fd = g_client_fd;
+        }
 
         timeval tv = {};
         tv.tv_usec = g_uart_tx_len ? 1000 : (g_client_uart_enabled ? 3000 : 25000);
@@ -662,6 +687,7 @@ void dap_mux_task(void *)
         }
         check_candidate();
         if (!flush_tx() || !drain_responses() || !flush_uart_tx()) close_client();
+        if (g_client_fd >= 0 && g_rx_len && !drain_rx_frames()) close_client();
         poll_uart_tx_to_client();
     }
 }
@@ -687,6 +713,12 @@ esp_err_t start(uint16_t port)
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
     g_wake_fd = eventfd(0, 0);
     if (g_wake_fd < 0) return ESP_ERR_NO_MEM;
+    if (g_uart_tx == g_uart_tx_internal) {
+        if (auto *burst = static_cast<uint8_t *>(heap_caps_malloc(kUartTxBurstSize, MALLOC_CAP_SPIRAM))) {
+            g_uart_tx = burst;
+            g_uart_tx_size = kUartTxBurstSize;
+        }
+    }
     auto *pool = new (std::nothrow) DapSlot[kSlots];
     g_requests = xQueueCreate(kSlots + 1, sizeof(DapSlot *));
     g_responses = xQueueCreate(kSlots, sizeof(DapSlot *));

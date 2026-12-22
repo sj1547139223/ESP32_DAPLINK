@@ -640,7 +640,7 @@ func main() {
 		if *flagAllowRelay {
 			logf("transport: Tailcat (P2P UDP direct preferred + seamless relay fallback)")
 		} else {
-			logf("transport: Tailcat (periodic UDP checks; closes DAP on detected relay or probe failure)")
+			logf("transport: Tailcat (periodic UDP checks; closes DAP on detected relay or 15s without a direct reply)")
 		}
 	} else if *flagDiscover {
 		discovery = &discoveryTarget{scan: transport.DiscoverLAN, logf: logf}
