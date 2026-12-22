@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 #include "esp_err.h"
@@ -41,5 +42,9 @@ void set_swd_config(uint8_t turnaround_cycles, bool data_phase);
 // Mutex for exclusive SWD bus access (needed for RTT concurrent polling)
 void lock();
 void unlock();
+
+// Bind only while holding the SWD lock. Pass nullptr before releasing it.
+void set_abort_source(const std::atomic<uint32_t> *generation, uint32_t initial);
+bool transfer_aborted();
 
 } // namespace swd

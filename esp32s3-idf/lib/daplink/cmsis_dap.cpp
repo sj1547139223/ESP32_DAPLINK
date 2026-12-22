@@ -1,6 +1,8 @@
 #include "cmsis_dap.h"
 
 #include <array>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
 
 #include "board_config.h"
@@ -9,15 +11,35 @@
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 #include "swd.h"
 #include "tusb.h"
 
 namespace {
 const char *kTag = "cmsis_dap";
-constexpr size_t kMaxResponseSize = 1500;  // Support elaphureLink large packets (> 64 bytes)
+using cmsis_dap::kMaxResponseSize;
 std::array<uint8_t, kMaxResponseSize> g_response{};
-bool g_connected = false;
+
+struct Transport {
+    // Snapshot before queueing or locking so an abort cannot be lost at dispatch.
+    std::atomic<uint32_t> abort_generation{0};
+    std::atomic<bool> connected{false};
+    std::atomic<uint32_t> activity_tick{0};
+};
+Transport g_usb;
+Transport g_network;
+Transport *g_active = nullptr;  // Protected by the SWD lock.
+
+struct UsbCommand {
+    std::array<uint8_t, board_config::kCmsisDapReportSize> data;
+    size_t length;
+    uint32_t abort_generation;
+    uint32_t session;
+};
+std::atomic<uint32_t> g_usb_session{0};
+std::atomic<bool> g_usb_present{false};
+std::atomic<QueueHandle_t> g_usb_queue{nullptr};
 
 // Transfer configuration (from DAP_TransferConfigure)
 uint8_t g_idle_cycles = 0;
@@ -49,9 +71,6 @@ constexpr uint8_t kCmdSwjPins = 0x10;
 constexpr uint8_t kCmdSwjClock = 0x11;
 constexpr uint8_t kCmdSwjSequence = 0x12;
 constexpr uint8_t kCmdSwdConfigure = 0x13;
-constexpr uint8_t kCmdJtagSequence = 0x14;
-constexpr uint8_t kCmdJtagConfigure = 0x15;
-constexpr uint8_t kCmdJtagIdcode = 0x16;
 
 constexpr uint8_t kDapPortDisabled = 0x00;
 constexpr uint8_t kDapPortSwd = 0x01;
@@ -63,36 +82,8 @@ constexpr uint8_t kTransferMatchValue = 1U << 4;
 constexpr uint8_t kTransferMatchMask = 1U << 5;
 constexpr uint8_t kTransferTimestamp = 1U << 7;
 
-uint32_t g_tx_fail_count = 0;
-bool g_suppress_usb_send = false;  // When true, send_response only caches, no USB write
-
-void send_response(size_t length)
-{
-    if (length > g_response.size()) {
-        length = g_response.size();
-    }
-
-    // Cache for later retrieval
-    cmsis_dap::g_last_dap_response_length = length;
-    std::memcpy(cmsis_dap::g_last_dap_response.data(), g_response.data(), length);
-
-    if (g_suppress_usb_send) {
-        return;  // WiFi path: caller reads from g_last_dap_response
-    }
-
-    // Send via vendor bulk IN endpoint
-    uint32_t written = tud_vendor_write(g_response.data(), static_cast<uint32_t>(length));
-    tud_vendor_flush();
-    if (written != length) {
-        g_tx_fail_count++;
-        ESP_LOGW(kTag, "TX FAIL #%lu: tried=%d wrote=%lu", (unsigned long)g_tx_fail_count,
-                 (int)length, (unsigned long)written);
-    }
-    ESP_LOGD(kTag, "send_response: len=%d wrote=%lu data=%02x%02x%02x%02x%02x%02x%02x%02x",
-             (int)length, (unsigned long)written,
-             g_response[0], g_response[1], g_response[2], g_response[3],
-             g_response[4], g_response[5], g_response[6], g_response[7]);
-}
+uint16_t g_active_packet_size = board_config::kCmsisDapReportSize;
+uint8_t g_active_packet_count = 1;
 
 void clear_response(uint8_t command)
 {
@@ -122,13 +113,12 @@ uint32_t get_u32_le(const uint8_t *buffer, size_t offset, size_t length)
            (static_cast<uint32_t>(buffer[offset + 3]) << 24);
 }
 
-void handle_dap_info(const uint8_t *buffer, size_t length)
+size_t handle_dap_info(const uint8_t *buffer, size_t length)
 {
     clear_response(kCmdInfo);
     if (length < 2) {
         g_response[1] = 0;
-        send_response(2);
-        return;
+        return 2;
     }
 
     switch (buffer[1]) {
@@ -136,108 +126,102 @@ void handle_dap_info(const uint8_t *buffer, size_t length)
         static constexpr char kVendor[] = "ESP DAPLink";
         g_response[1] = sizeof(kVendor) - 1;
         std::memcpy(&g_response[2], kVendor, sizeof(kVendor) - 1);
-        send_response(2 + sizeof(kVendor) - 1);
-        break;
+        return 2 + sizeof(kVendor) - 1;
     }
     case 0x02: {
-        static constexpr char kProduct[] = "ESP32S3 CMSIS-DAP";
-        g_response[1] = sizeof(kProduct) - 1;
-        std::memcpy(&g_response[2], kProduct, sizeof(kProduct) - 1);
-        send_response(2 + sizeof(kProduct) - 1);
-        break;
+        static constexpr char kProductUsb[] = "ESP32S3 CMSIS-DAP (USB)";
+        static constexpr char kProductNet[] = "ESP32S3 CMSIS-DAP (NET)";
+        const char *prod = g_active == &g_network ? kProductNet : kProductUsb;
+        const size_t plen = g_active == &g_network ? (sizeof(kProductNet) - 1) : (sizeof(kProductUsb) - 1);
+        g_response[1] = static_cast<uint8_t>(plen);
+        std::memcpy(&g_response[2], prod, plen);
+        return 2 + plen;
     }
     case 0x03: {
-        static constexpr char kSerial[] = "ESP32S3-0001";
-        g_response[1] = sizeof(kSerial) - 1;
-        std::memcpy(&g_response[2], kSerial, sizeof(kSerial) - 1);
-        send_response(2 + sizeof(kSerial) - 1);
-        break;
+        static constexpr char kSerialUsb[] = "ESP32S3-0001";
+        static constexpr char kSerialNet[] = "ESP32S3-NET-0001";
+        const char *ser = g_active == &g_network ? kSerialNet : kSerialUsb;
+        const size_t slen = g_active == &g_network ? (sizeof(kSerialNet) - 1) : (sizeof(kSerialUsb) - 1);
+        g_response[1] = static_cast<uint8_t>(slen);
+        std::memcpy(&g_response[2], ser, slen);
+        return 2 + slen;
     }
     case 0x04: {  // CMSIS-DAP Protocol Version
         static constexpr char kFwVersion[] = "2.1.1";
         g_response[1] = sizeof(kFwVersion) - 1;
         std::memcpy(&g_response[2], kFwVersion, sizeof(kFwVersion) - 1);
-        send_response(2 + sizeof(kFwVersion) - 1);
-        break;
+        return 2 + sizeof(kFwVersion) - 1;
     }
     case 0x05: {
         static constexpr char kTargetVendor[] = "ARM";
         g_response[1] = sizeof(kTargetVendor) - 1;
         std::memcpy(&g_response[2], kTargetVendor, sizeof(kTargetVendor) - 1);
-        send_response(2 + sizeof(kTargetVendor) - 1);
-        break;
+        return 2 + sizeof(kTargetVendor) - 1;
     }
     case 0x06: {
         static constexpr char kTargetName[] = "Cortex-M";
         g_response[1] = sizeof(kTargetName) - 1;
         std::memcpy(&g_response[2], kTargetName, sizeof(kTargetName) - 1);
-        send_response(2 + sizeof(kTargetName) - 1);
-        break;
+        return 2 + sizeof(kTargetName) - 1;
     }
     case 0x07:  // Board Vendor (string, optional)
     case 0x08:  // Board Name (string, optional)
     case 0x09:  // Product Firmware Version (string, optional)
         g_response[1] = 0;
-        send_response(2);
-        break;
+        return 2;
     case 0xF0:  // Capabilities
         g_response[1] = 1;
         g_response[2] = 0x01;  // Bit 0: SWD support
-        send_response(3);
-        break;
+        return 3;
     case 0xF1:  // Test Domain Timer
         g_response[1] = 4;
         put_u32_le(2, 1000000);  // 1MHz timer
-        send_response(6);
-        break;
+        return 6;
     case 0xFB:  // UART RX Buffer Size (not supported)
     case 0xFC:  // UART TX Buffer Size (not supported)
         g_response[1] = 0;
-        send_response(2);
-        break;
+        return 2;
     case 0xFD:  // SWO Trace Buffer Size (not supported)
         g_response[1] = 0;
-        send_response(2);
-        break;
+        return 2;
     case 0xFE:  // Packet Count
         g_response[1] = 1;
-        g_response[2] = 1;  // Single packet buffering
-        send_response(3);
-        break;
+        g_response[2] = g_active_packet_count;
+        return 3;
     case 0xFF:  // Packet Size (uint16_t LE)
         g_response[1] = 2;
-        g_response[2] = static_cast<uint8_t>(board_config::kCmsisDapReportSize & 0xFF);
-        g_response[3] = static_cast<uint8_t>((board_config::kCmsisDapReportSize >> 8) & 0xFF);
-        send_response(4);
-        break;
+        g_response[2] = static_cast<uint8_t>(g_active_packet_size & 0xFF);
+        g_response[3] = static_cast<uint8_t>((g_active_packet_size >> 8) & 0xFF);
+        return 4;
     default:
         g_response[1] = 0;
-        send_response(2);
-        break;
+        return 2;
     }
 }
 
-void handle_connect(const uint8_t *buffer, size_t length)
+size_t handle_connect(const uint8_t *buffer, size_t length)
 {
     clear_response(kCmdConnect);
     const uint8_t requested_port = (length >= 2) ? buffer[1] : kDapPortSwd;
     if (requested_port != kDapPortSwd && requested_port != 0x00) {
         // Only SWD is supported; JTAG (2) or unknown ports fail
         g_response[1] = kDapPortDisabled;
-        send_response(2);
-        return;
+        return 2;
     }
 
     if (swd::connect() == ESP_OK) {
-        g_connected = true;
+        g_active->connected = true;
         g_response[1] = kDapPortSwd;
         ESP_LOGW(kTag, "Connected [FW v13]");
     }
-    send_response(2);
+    return 2;
 }
 
-void handle_disconnect()
+void release_session(Transport &transport)
 {
+    if (!transport.connected.exchange(false)) return;
+    if (g_usb.connected || g_network.connected) return;
+    swd::disconnect();
     ESP_LOGW(kTag, "=== SESSION SUMMARY v2: xfer=%lu block=%lu fault=%lu mismatch=%lu ap_r=%lu ap_w=%lu last_sel=0x%lx ===",
              (unsigned long)g_stat_xfer, (unsigned long)g_stat_block,
              (unsigned long)g_stat_fault, (unsigned long)g_stat_mismatch,
@@ -245,37 +229,41 @@ void handle_disconnect()
              (unsigned long)g_last_select);
     g_stat_xfer = g_stat_block = g_stat_fault = g_stat_mismatch = 0;
     g_stat_ap_read = g_stat_ap_write = 0;
-    clear_response(kCmdDisconnect);
-    swd::disconnect();
-    g_connected = false;
-    g_response[1] = 0;
-    send_response(2);
 }
 
-void handle_delay(const uint8_t *buffer, size_t length)
+size_t handle_disconnect()
+{
+    release_session(*g_active);
+    clear_response(kCmdDisconnect);
+    g_response[1] = 0;
+    return 2;
+}
+
+size_t handle_delay(const uint8_t *buffer, size_t length)
 {
     clear_response(kCmdDelay);
     const uint16_t delay_us = (length >= 3) ? static_cast<uint16_t>(buffer[1] | (buffer[2] << 8)) : 0;
     esp_rom_delay_us(delay_us);
     g_response[1] = 0;
-    send_response(2);
+    return 2;
 }
 
-void handle_swj_clock(const uint8_t *buffer, size_t length)
+size_t handle_swj_clock(const uint8_t *buffer, size_t length)
 {
     clear_response(kCmdSwjClock);
     const uint32_t hz = get_u32_le(buffer, 1, length);
     g_response[1] = (swd::set_clock_hz(hz == 0 ? 1000000UL : hz) == ESP_OK) ? 0 : 0xFF;
-    send_response(2);
+    return 2;
 }
 
-void handle_swj_sequence(const uint8_t *buffer, size_t length)
+size_t handle_swj_sequence(const uint8_t *buffer, size_t length)
 {
     clear_response(kCmdSwjSequence);
     if (length >= 2) {
-        // Ensure output is enabled for SWJ sequence
+        // Ensure level-shifter A->B direction and GPIO output are enabled for SWJ sequence
+        gpio_set_level(board_config::kSwdDirPin, 1);
         gpio_set_direction(board_config::kSwdOutputPin, GPIO_MODE_OUTPUT);
-        const uint8_t count = buffer[1] == 0 ? 256 : buffer[1];
+        const size_t count = buffer[1] == 0 ? 256 : buffer[1];
         size_t bit_index = 0;
         for (size_t byte_index = 2; byte_index < length && bit_index < count; ++byte_index) {
             for (int bit = 0; bit < 8 && bit_index < count; ++bit, ++bit_index) {
@@ -289,17 +277,10 @@ void handle_swj_sequence(const uint8_t *buffer, size_t length)
     }
     ESP_LOGD(kTag, "SWJ_Seq bits=%d", (length >= 2) ? (buffer[1] == 0 ? 256 : buffer[1]) : 0);
     g_response[1] = 0;
-    send_response(2);
+    return 2;
 }
 
-void handle_simple_ok(uint8_t command)
-{
-    clear_response(command);
-    g_response[1] = 0;
-    send_response(2);
-}
-
-void handle_host_status(const uint8_t *buffer, size_t length)
+size_t handle_host_status(const uint8_t *buffer, size_t length)
 {
     clear_response(kCmdHostStatus);
     if (length >= 3) {
@@ -308,10 +289,10 @@ void handle_host_status(const uint8_t *buffer, size_t length)
         ESP_LOGD(kTag, "Host status: type=%d status=%d", type, status);
     }
     g_response[1] = 0;
-    send_response(2);
+    return 2;
 }
 
-void handle_transfer_configure(const uint8_t *buffer, size_t length)
+size_t handle_transfer_configure(const uint8_t *buffer, size_t length)
 {
     clear_response(kCmdTransferConfigure);
     if (length >= 6) {
@@ -323,10 +304,10 @@ void handle_transfer_configure(const uint8_t *buffer, size_t length)
         ESP_LOGD(kTag, "Transfer config: idle=%d wait=%d match=%d", g_idle_cycles, g_wait_retry, g_match_retry);
     }
     g_response[1] = 0;
-    send_response(2);
+    return 2;
 }
 
-void handle_swd_configure(const uint8_t *buffer, size_t length)
+size_t handle_swd_configure(const uint8_t *buffer, size_t length)
 {
     clear_response(kCmdSwdConfigure);
     if (length >= 2) {
@@ -339,10 +320,10 @@ void handle_swd_configure(const uint8_t *buffer, size_t length)
         ESP_LOGD(kTag, "SWD config: raw=0x%02x turnaround=%d data_phase=%d", config, trn, data_phase);
     }
     g_response[1] = 0;
-    send_response(2);
+    return 2;
 }
 
-void handle_swj_pins(const uint8_t *buffer, size_t length)
+size_t handle_swj_pins(const uint8_t *buffer, size_t length)
 {
     clear_response(kCmdSwjPins);
     if (length >= 7) {
@@ -355,6 +336,8 @@ void handle_swj_pins(const uint8_t *buffer, size_t length)
             gpio_set_level(board_config::kSwclkPin, (pin_output >> 0) & 1);
         }
         if (pin_select & (1 << 1)) {  // SWDIO
+            gpio_set_level(board_config::kSwdDirPin, 1);
+            gpio_set_direction(board_config::kSwdOutputPin, GPIO_MODE_OUTPUT);
             gpio_set_level(board_config::kSwdOutputPin, (pin_output >> 1) & 1);
         }
         // nRESET (bit 7): hardware reset via GPIO3 + software reset via AIRCR
@@ -395,27 +378,26 @@ void handle_swj_pins(const uint8_t *buffer, size_t length)
     } else {
         g_response[1] = 0;
     }
-    send_response(2);
+    return 2;
 }
 
-void handle_reset_target(const uint8_t *buffer, size_t length)
+size_t handle_reset_target(const uint8_t *buffer, size_t length)
 {
     clear_response(kCmdResetTarget);
     g_response[1] = 0;  // Execute status (0=OK)
     g_response[2] = 0;  // Response data
-    send_response(3);
+    return 3;
 }
 
 
-void handle_transfer(const uint8_t *buffer, size_t length)
+size_t handle_transfer(const uint8_t *buffer, size_t length)
 {
     g_stat_xfer++;
     clear_response(kCmdTransfer);
     if (length < 3) {
         g_response[1] = 0;
         g_response[2] = 0xFF;
-        send_response(3);
-        return;
+        return 3;
     }
 
     const uint8_t transfer_count = buffer[2];
@@ -452,6 +434,10 @@ void handle_transfer(const uint8_t *buffer, size_t length)
     bool check_write = false;
 
     for (uint8_t index = 0; index < transfer_count && request_offset < length; ++index) {
+        if (swd::transfer_aborted()) {
+            transfer_status = 0x02;
+            break;
+        }
         const uint8_t request = buffer[request_offset++];
 
         // Handle Match Mask: store mask, no actual transfer (not counted)
@@ -490,7 +476,12 @@ void handle_transfer(const uint8_t *buffer, size_t length)
 
             bool matched = false;
             uint32_t last_read_val = 0;
-            for (uint16_t retry = 0; retry <= g_match_retry; ++retry) {
+            for (uint32_t retry = 0; retry <= g_match_retry; ++retry) {
+                if (retry != 0 && retry % 256 == 0) vTaskDelay(1);
+                if (swd::transfer_aborted()) {
+                    transfer_status = 0x02;
+                    break;
+                }
                 auto result = swd::raw_transfer(ap, true, addr, 0);
                 if (result.error != ESP_OK) {
                     transfer_status = (result.ack == 0x2) ? 0x02 : 0x04;
@@ -627,7 +618,7 @@ void handle_transfer(const uint8_t *buffer, size_t length)
     }
 
     // Flush last pending AP read via RDBUFF
-    if (post_read) {
+    if (post_read && transfer_status == 1) {
         auto rdbuf = swd::read_dp(0x0C);
         if (rdbuf.error != ESP_OK) {
             ESP_LOGW(kTag, "RDBUFF flush FAIL ack=%d err=%d", rdbuf.ack, rdbuf.error);
@@ -638,7 +629,7 @@ void handle_transfer(const uint8_t *buffer, size_t length)
             response_offset += 4;
             ++completed;
         }
-    } else if (check_write) {
+    } else if (check_write && transfer_status == 1) {
         // Last transfer was AP write — verify completion via RDBUFF
         auto rdbuf = swd::read_dp(0x0C);
         if (rdbuf.error != ESP_OK) {
@@ -652,7 +643,7 @@ void handle_transfer(const uint8_t *buffer, size_t length)
 
     // Auto-clear STICKYERR when FAULT detected to prevent cascading FAULTs
     // on subsequent commands. The FAULT status is still reported to the host.
-    if (transfer_status == 0x04 || transfer_status == 0x02) {
+    if ((transfer_status == 0x04 || transfer_status == 0x02) && !swd::transfer_aborted()) {
         auto abort_r = swd::write_abort(0x1E);
         // Verify STICKYERR was cleared by reading CTRL/STAT
         auto cs = swd::raw_transfer(false, true, 0x04, 0);  // DP Read CTRL/STAT
@@ -660,10 +651,10 @@ void handle_transfer(const uint8_t *buffer, size_t length)
                  abort_r.ack, cs.ack, (unsigned long)cs.value);
     }
 
-    send_response(response_offset);
+    return response_offset;
 }
 
-void handle_transfer_block(const uint8_t *buffer, size_t length)
+size_t handle_transfer_block(const uint8_t *buffer, size_t length)
 {
     g_stat_block++;
     clear_response(kCmdTransferBlock);
@@ -671,8 +662,7 @@ void handle_transfer_block(const uint8_t *buffer, size_t length)
         g_response[1] = 0;
         g_response[2] = 0;
         g_response[3] = 0xFF;
-        send_response(4);
-        return;
+        return 4;
     }
 
     const uint16_t transfer_count = static_cast<uint16_t>(buffer[2] | (buffer[3] << 8));
@@ -682,8 +672,7 @@ void handle_transfer_block(const uint8_t *buffer, size_t length)
         g_response[1] = 0;
         g_response[2] = 0;
         g_response[3] = 0x04;
-        send_response(4);
-        return;
+        return 4;
     }
 
     const bool ap = (request & kTransferApnDp) != 0;
@@ -706,6 +695,10 @@ void handle_transfer_block(const uint8_t *buffer, size_t length)
     uint8_t transfer_status = 1;
 
     for (uint16_t index = 0; index < transfer_count; ++index) {
+        if (swd::transfer_aborted()) {
+            transfer_status = 0x02;
+            break;
+        }
         swd::TransferResult result{};
         if (read) {
             if (ap) g_stat_ap_read++;
@@ -728,17 +721,17 @@ void handle_transfer_block(const uint8_t *buffer, size_t length)
                     }
                     put_u32_le(response_offset, result.value);
                     response_offset += 4;
+                    ++completed;
                 }
-                ++completed;
             } else {
                 // DP Read: data is immediately valid
-                ++completed;
                 if (response_offset + 4 > g_response.size()) {
                     transfer_status = 0x04;
                     break;
                 }
                 put_u32_le(response_offset, result.value);
                 response_offset += 4;
+                ++completed;
             }
         } else {
             if (request_offset + 4 > length) {
@@ -762,7 +755,7 @@ void handle_transfer_block(const uint8_t *buffer, size_t length)
     }
 
     // Flush last AP read via RDBUFF
-    if (read && ap && completed > 0 && transfer_status == 1) {
+    if (read && ap && transfer_count > 0 && transfer_status == 1) {
         auto rdbuf = swd::read_dp(0x0C);
         if (rdbuf.error != ESP_OK) {
             transfer_status = (rdbuf.ack == 0x2) ? 0x02 : 0x04;
@@ -770,6 +763,7 @@ void handle_transfer_block(const uint8_t *buffer, size_t length)
             if (response_offset + 4 <= g_response.size()) {
                 put_u32_le(response_offset, rdbuf.value);
                 response_offset += 4;
+                ++completed;
             }
         }
     } else if (!read && ap && completed > 0 && transfer_status == 1) {
@@ -791,169 +785,376 @@ void handle_transfer_block(const uint8_t *buffer, size_t length)
     }
 
     // Auto-clear STICKYERR when FAULT detected to prevent cascading FAULTs
-    if (transfer_status == 0x04 || transfer_status == 0x02) {
+    if ((transfer_status == 0x04 || transfer_status == 0x02) && !swd::transfer_aborted()) {
         auto abort_r = swd::write_abort(0x1E);
         auto cs = swd::raw_transfer(false, true, 0x04, 0);  // DP Read CTRL/STAT
         ESP_LOGW(kTag, "Blk auto-clear: abort_ack=%d CTRL/STAT ack=%d val=0x%08lx",
                  abort_r.ack, cs.ack, (unsigned long)cs.value);
     }
 
-    send_response(response_offset);
+    return response_offset;
+}
+
+size_t measure_command(const uint8_t *cmd, size_t max_len, size_t &response_size)
+{
+    response_size = 2;
+    if (cmd == nullptr || max_len < 1) {
+        return 0;
+    }
+    switch (cmd[0]) {
+    case kCmdInfo: return 2;
+    case kCmdHostStatus: return 3;
+    case kCmdConnect: return 2;
+    case kCmdDisconnect: return 1;
+    case kCmdTransferConfigure: return 6;
+    case kCmdTransferAbort: return 1;
+    case kCmdWriteAbort: return 6;
+    case kCmdDelay: return 3;
+    case kCmdResetTarget: response_size = 3; return 1;
+    case kCmdSwjPins: return 7;
+    case kCmdSwjClock: return 5;
+    case kCmdSwdConfigure: return 2;
+    case kCmdSwjSequence: {
+        if (max_len < 2) return 0;
+        const uint8_t bits = cmd[1];
+        const size_t byte_count = (bits == 0) ? 32 : ((bits + 7) / 8);
+        return 2 + byte_count;
+    }
+    case kCmdTransfer: {
+        if (max_len < 3) return 0;
+        response_size = 3;
+        size_t pos = 3;
+        const uint8_t count = cmd[2];
+        for (uint8_t i = 0; i < count; ++i) {
+            if (pos >= max_len) return 0;
+            const uint8_t req = cmd[pos++];
+            const bool is_read = (req & kTransferRnW) != 0;
+            const bool has_match = (req & (kTransferMatchValue | kTransferMatchMask)) != 0;
+            if (!is_read || has_match) {
+                pos += 4;
+            } else {
+                response_size += 4;
+            }
+        }
+        return pos;
+    }
+    case kCmdTransferBlock: {
+        if (max_len < 5) return 0;
+        const uint16_t count = static_cast<uint16_t>(cmd[2] | (cmd[3] << 8));
+        const uint8_t req = cmd[4];
+        const bool is_read = (req & kTransferRnW) != 0;
+        response_size = 4 + (is_read ? static_cast<size_t>(count) * 4 : 0);
+        return is_read ? 5 : (5 + static_cast<size_t>(count) * 4);
+    }
+    default:
+        return 0;
+    }
+}
+
+size_t execute_one(const uint8_t *buffer, size_t length, size_t response_size, size_t capacity)
+{
+    // Info is read-only. Its encoded strings give the exact length for this transport.
+    if (buffer[0] == kCmdInfo) {
+        const size_t n = handle_dap_info(buffer, length);
+        return n <= capacity ? n : 0;
+    }
+    if (response_size > capacity) return 0;
+    switch (buffer[0]) {
+    case kCmdHostStatus: return handle_host_status(buffer, length);
+    case kCmdTransferConfigure: return handle_transfer_configure(buffer, length);
+    case kCmdSwdConfigure: return handle_swd_configure(buffer, length);
+    case kCmdSwjPins: return handle_swj_pins(buffer, length);
+    case kCmdResetTarget: return handle_reset_target(buffer, length);
+    case kCmdWriteAbort: {
+        clear_response(kCmdWriteAbort);
+        if (length < 6) {
+            g_response[1] = 0xFF;
+            return 2;
+        }
+        const auto result = swd::write_abort(get_u32_le(buffer, 2, length));
+        // The DP accepts an ABORT write even with STICKYERR set.
+        g_response[1] = (result.ack == 1 || result.ack == 4) ? 0 : 0xFF;
+        return 2;
+    }
+    case kCmdConnect: return handle_connect(buffer, length);
+    case kCmdDisconnect: return handle_disconnect();
+    case kCmdDelay: return handle_delay(buffer, length);
+    case kCmdSwjClock: return handle_swj_clock(buffer, length);
+    case kCmdSwjSequence: return handle_swj_sequence(buffer, length);
+    case kCmdTransfer: return handle_transfer(buffer, length);
+    case kCmdTransferBlock: return handle_transfer_block(buffer, length);
+    default: return 0;
+    }
+}
+
+size_t execute_packet(const uint8_t *input, size_t length, uint8_t *output, size_t capacity)
+{
+    if (input[0] == 0x7E) {
+        output[0] = 0xFF;  // DAP_QueueCommands unsupported, atomic capability is clear.
+        return 1;
+    }
+    if (input[0] == 0x7F) {
+        if (length < 2 || capacity < 2) return 0;
+        // Shared under the SWD lock so callers may reuse the input buffer for output.
+        static std::array<uint8_t, kMaxResponseSize> batch;
+        batch[0] = 0x7F;
+        batch[1] = 0;
+        size_t in = 2;
+        size_t out = 2;
+        while (in < length && batch[1] < input[1] && !swd::transfer_aborted()) {
+            size_t response_size;
+            const size_t request_size = measure_command(input + in, length - in, response_size);
+            if (!request_size || request_size > length - in || input[in] == kCmdTransferAbort) break;
+            const size_t n = execute_one(input + in, request_size, response_size, capacity - out);
+            if (!n || n > capacity - out) break;
+            std::memcpy(batch.data() + out, g_response.data(), n);
+            out += n;
+            in += request_size;
+            ++batch[1];
+        }
+        std::memcpy(output, batch.data(), out);
+        return out;
+    }
+
+    size_t response_size;
+    const size_t request_size = measure_command(input, length, response_size);
+    if (input[0] == kCmdTransfer || input[0] == kCmdTransferBlock) {
+        if (!request_size || request_size > length || response_size > capacity) {
+            const size_t header = input[0] == kCmdTransfer ? 3 : 4;
+            if (capacity < header) return 0;
+            output[0] = input[0];
+            std::memset(output + 1, 0, header - 2);
+            output[header - 1] = 0x08;  // Protocol error, no transfers performed.
+            return header;
+        }
+    }
+    if (!request_size && input[0] != kCmdSwjSequence) {
+        output[0] = input[0];
+        return 1;
+    }
+    const size_t n = execute_one(input, length, response_size, capacity);
+    if (n > capacity) return 0;
+    std::memcpy(output, g_response.data(), n);
+    return n;
+}
+
+size_t process_locked(Transport &transport, uint32_t generation,
+                      const uint8_t *input, size_t length, uint8_t *output, size_t capacity,
+                      uint16_t packet_size, uint8_t packet_count)
+{
+    g_active = &transport;
+    transport.activity_tick = xTaskGetTickCount();
+    g_active_packet_size = (packet_size >= 64 && packet_size <= kMaxResponseSize)
+        ? packet_size : board_config::kCmsisDapReportSize;
+    g_active_packet_count = (packet_count >= 1 && packet_count <= 16) ? packet_count : 1;
+    if (capacity > g_active_packet_size) capacity = g_active_packet_size;
+    swd::set_abort_source(&transport.abort_generation, generation);
+    const size_t n = execute_packet(input, length, output, capacity);
+    swd::set_abort_source(nullptr, 0);
+    g_active = nullptr;
+    return n;
+}
+
+void send_usb_response(const uint8_t *data, size_t length, uint32_t session)
+{
+    while (length && session == g_usb_session && tud_vendor_mounted()) {
+#if CFG_TUD_VENDOR_TXRX_BUFFERED
+        // Never append another short DAP response to a pending bulk IN packet.
+        if (tud_vendor_write_available() < CFG_TUD_VENDOR_TX_BUFSIZE) {
+            tud_vendor_write_flush();
+            vTaskDelay(1);
+            continue;
+        }
+#endif
+        const uint32_t written = tud_vendor_write(data, length);
+#if CFG_TUD_VENDOR_TXRX_BUFFERED
+        tud_vendor_write_flush();
+#endif
+        data += written;
+        length -= written;
+        if (length) vTaskDelay(1);
+    }
+}
+
+void usb_worker(void *arg)
+{
+    const auto queue = static_cast<QueueHandle_t>(arg);
+    UsbCommand command{};
+    std::array<uint8_t, board_config::kCmsisDapReportSize> reply{};
+    uint32_t session = 0;
+    for (;;) {
+        if (xQueueReceive(queue, &command, portMAX_DELAY) != pdTRUE) continue;
+        size_t n = 0;
+        swd::lock();
+        const uint32_t current = g_usb_session.load();
+        if (current != session) {
+            release_session(g_usb);
+            g_usb.activity_tick = 0;
+            session = current;
+        }
+        if (command.length && command.session == current && tud_vendor_mounted()) {
+            n = process_locked(g_usb, command.abort_generation, command.data.data(), command.length,
+                               reply.data(), reply.size(), board_config::kCmsisDapReportSize, 1);
+        }
+        swd::unlock();
+        send_usb_response(reply.data(), n, session);
+    }
+}
+
+bool active_recent(const Transport &transport, uint32_t window_ms)
+{
+    const uint32_t last = transport.activity_tick.load();
+    return last != 0 && xTaskGetTickCount() - last <= pdMS_TO_TICKS(window_ms);
 }
 
 } // namespace
 
 namespace cmsis_dap {
 
-bool is_connected() { return g_connected; }
-
-// Track DAP activity: RTT pauses while DAP is busy
-static uint32_t g_last_activity_tick = 0;
+bool is_connected() { return g_usb.connected || g_network.connected; }
 
 bool is_dap_busy()
 {
-    if (!g_connected) return false;
-    uint32_t now = xTaskGetTickCount();
-    // Busy if last DAP command was within 2 seconds
-    return (now - g_last_activity_tick) < pdMS_TO_TICKS(2000);
+    return (g_usb.connected && active_recent(g_usb, 2000)) ||
+           (g_network.connected && active_recent(g_network, 2000));
 }
 
-std::array<uint8_t, kMaxResponseSize> g_last_dap_response{};
-size_t g_last_dap_response_length = 0;
+bool is_dap_active_recent(uint32_t window_ms)
+{
+    return active_recent(g_usb, window_ms) || active_recent(g_network, window_ms);
+}
+
+void request_transfer_abort(bool network)
+{
+    Transport &transport = network ? g_network : g_usb;
+    transport.abort_generation.fetch_add(1, std::memory_order_relaxed);
+}
+
+void network_disconnected()
+{
+    swd::lock();
+    release_session(g_network);
+    g_network.activity_tick = 0;
+    swd::unlock();
+}
 
 esp_err_t init()
 {
+    if (g_usb_queue.load()) return ESP_OK;
     ESP_RETURN_ON_ERROR(swd::init(), kTag, "swd init failed");
-    ESP_LOGI(kTag, "CMSIS-DAP ready on SWCLK=%d SWD_IN=%d SWD_OUT=%d",
+    QueueHandle_t queue = xQueueCreate(4, sizeof(UsbCommand));
+    if (!queue) return ESP_ERR_NO_MEM;
+    if (xTaskCreate(usb_worker, "dap_usb", 4096, queue, 4, nullptr) != pdPASS) {
+        vQueueDelete(queue);
+        return ESP_ERR_NO_MEM;
+    }
+    g_usb_queue = queue;
+    ESP_LOGI(kTag, "CMSIS-DAP ready on SWCLK=%d SWD_IN=%d SWD_OUT=%d SWD_DIR=%d",
              board_config::kSwclkPin,
              board_config::kSwdInputPin,
-             board_config::kSwdOutputPin);
+             board_config::kSwdOutputPin,
+             board_config::kSwdDirPin);
     return ESP_OK;
 }
 
 void poll()
 {
-    // Vendor data is handled synchronously in tud_vendor_rx_cb
+    if (!tud_vendor_mounted() && g_usb_present.exchange(false)) {
+        ++g_usb_session;
+        request_transfer_abort(false);
+        // Wake the worker for cleanup. A full queue already guarantees a wakeup.
+        const UsbCommand wake{};
+        xQueueSend(g_usb_queue.load(), &wake, 0);
+    }
 }
 
 void on_vendor_data(const uint8_t *buffer, size_t length)
 {
-    g_last_activity_tick = xTaskGetTickCount();
-    if (length == 0 || buffer == nullptr) {
+    if (!buffer || !length) return;
+    if (buffer[0] == kCmdTransferAbort) {
+        request_transfer_abort(false);
         return;
     }
-
-    ESP_LOGD(kTag, "RX cmd=0x%02x len=%d", buffer[0], length);
-
-    switch (buffer[0]) {
-    case kCmdInfo:
-        handle_dap_info(buffer, length);
-        break;
-    case kCmdHostStatus:
-        handle_host_status(buffer, length);
-        break;
-    case kCmdTransferConfigure:
-        handle_transfer_configure(buffer, length);
-        break;
-    case kCmdSwdConfigure:
-        handle_swd_configure(buffer, length);
-        break;
-    case kCmdSwjPins:
-        handle_swj_pins(buffer, length);
-        break;
-    case kCmdResetTarget:
-        handle_reset_target(buffer, length);
-        break;
-    case kCmdTransferAbort:
-        handle_simple_ok(buffer[0]);
-        break;
-    case kCmdWriteAbort: {
-        // DAP_WriteABORT: actually write to ABORT register
-        // Format: [cmd, dap_index, abort_word(4 bytes LE)]
-        // Per ARM ADI spec, ABORT writes are ALWAYS accepted by the DP even when
-        // STICKYERR is set (ACK=FAULT). The data phase clears the error flags.
-        // Return OK status for both ACK=OK and ACK=FAULT.
-        clear_response(kCmdWriteAbort);
-        if (length >= 6) {
-            const uint32_t abort_val = get_u32_le(buffer, 2, length);
-            swd::TransferResult r = swd::write_abort(abort_val);
-            g_response[1] = (r.ack == 0x1 || r.ack == 0x4) ? 0x00 : 0xFF;  // OK or FAULT both acceptable
-            ESP_LOGW(kTag, "WriteAbort val=0x%08lx ack=%d resp=%s",
-                     (unsigned long)abort_val, r.ack,
-                     g_response[1] == 0 ? "OK" : "FAIL");
-        } else {
-            g_response[1] = 0xFF;
-        }
-        send_response(2);
-        break;
+    const QueueHandle_t queue = g_usb_queue.load();
+    if (!queue || length > board_config::kCmsisDapReportSize) return;
+    g_usb_present = true;
+    UsbCommand command{};
+    command.session = g_usb_session.load();
+    command.abort_generation = g_usb.abort_generation.load();
+    command.length = length;
+    std::memcpy(command.data.data(), buffer, length);
+    if (xQueueSend(queue, &command, 0) != pdTRUE) {
+        ESP_LOGW(kTag, "USB DAP queue full (advertised packet count is one)");
     }
-    case kCmdConnect:
-        handle_connect(buffer, length);
-        break;
-    case kCmdDisconnect:
-        handle_disconnect();
-        break;
-    case kCmdDelay:
-        handle_delay(buffer, length);
-        break;
-    case kCmdSwjClock:
-        handle_swj_clock(buffer, length);
-        break;
-    case kCmdSwjSequence:
-        handle_swj_sequence(buffer, length);
-        break;
-    case kCmdTransfer:
-        handle_transfer(buffer, length);
-        break;
-    case kCmdTransferBlock:
-        handle_transfer_block(buffer, length);
-        break;
-    case kCmdJtagSequence:
-    case kCmdJtagConfigure:
-    case kCmdJtagIdcode:
-        clear_response(buffer[0]);
-        send_response(1);
-        break;
-    default:
-        clear_response(buffer[0]);
-        send_response(1);
-        break;
+}
+
+size_t request_command_size(const uint8_t *cmd, size_t max_len)
+{
+    size_t response_size;
+    return measure_command(cmd, max_len, response_size);
+}
+
+size_t process_command_ex(const uint8_t *input, size_t input_len,
+                          uint8_t *output, size_t output_max,
+                          uint16_t packet_size, uint8_t packet_count)
+{
+    if (!input || !input_len) return 0;
+    if (input[0] == kCmdTransferAbort) {
+        request_transfer_abort(true);
+        return 0;
     }
+    if (!output || !output_max) return 0;
+    const uint32_t generation = g_network.abort_generation.load();
+    swd::lock();
+    const size_t n = process_locked(g_network, generation, input, input_len, output, output_max,
+                                    packet_size, packet_count);
+    swd::unlock();
+    return n;
+}
+
+size_t process_command(const uint8_t *input, size_t input_len,
+                       uint8_t *output, size_t output_max)
+{
+    return process_command_ex(input, input_len, output, output_max,
+                              board_config::kCmsisDapReportSize, 1);
 }
 
 } // namespace cmsis_dap
 
-size_t cmsis_dap::process_command(const uint8_t *input, size_t input_len,
-                                   uint8_t *output, size_t output_max)
-{
-    swd::lock();
-    g_suppress_usb_send = true;
-    on_vendor_data(input, input_len);
-    g_suppress_usb_send = false;
-    swd::unlock();
-
-    size_t len = g_last_dap_response_length;
-    if (len > output_max) {
-        len = output_max;
-    }
-    std::memcpy(output, g_last_dap_response.data(), len);
-    return len;
-}
-
 // TinyUSB vendor callbacks
+#if CFG_TUD_API_V0_19_COMPAT
 extern "C" void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint16_t bufsize)
+#else
+extern "C" void tud_vendor_rx_cb(uint8_t itf, uint8_t const* buffer, uint32_t bufsize)
+#endif
 {
-    (void)itf;
-    if (bufsize > 0 && buffer != nullptr) {
-        swd::lock();
+    if (buffer != nullptr && bufsize > 0) {
         cmsis_dap::on_vendor_data(buffer, bufsize);
-        swd::unlock();
+        return;
     }
-    // Drain the internal stream FIFO so the endpoint can be re-armed for the next transfer.
-    uint8_t drain[64];
-    while (tud_vendor_available() > 0) {
-        tud_vendor_read(drain, sizeof(drain));
+
+#if CFG_TUD_VENDOR_TXRX_BUFFERED
+    // With buffered TinyUSB vendor RX, the callback receives no payload. The
+    // FIFO contains the current bulk OUT transfer (one endpoint-MPS report).
+    // Read it once rather than draining across transfer boundaries.
+    std::array<uint8_t, board_config::kCmsisDapReportSize> report{};
+    const uint32_t available = tud_vendor_n_available(itf);
+    if (available == 0) {
+        return;
     }
+    if (available > report.size()) {
+        ESP_LOGW(kTag, "Discarding oversized vendor RX transfer: %lu bytes", (unsigned long)available);
+        tud_vendor_n_read_flush(itf);
+        return;
+    }
+    const uint32_t n = tud_vendor_n_read(itf, report.data(), available);
+    if (n > 0) {
+        cmsis_dap::on_vendor_data(report.data(), n);
+    }
+#else
+    // In direct-callback mode an empty callback carries no data.
+    (void)itf;
+#endif
 }
 
 extern "C" void tud_vendor_tx_cb(uint8_t itf, uint32_t sent_bytes)

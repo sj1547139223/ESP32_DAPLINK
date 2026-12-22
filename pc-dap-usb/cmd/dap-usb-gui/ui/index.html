@@ -1,0 +1,713 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="session-token" content="__SESSION_TOKEN__">
+  <title>ESP32-S3 DAPLink 无线虚拟 USB 上位机</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230ea5e9'/%3E%3Cpath d='M9 17h6l-2 7 10-11h-6l2-7z' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">DAPLink USB</div>
+          <div class="brand-sub">ESP32-S3 无线调试上位机</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="nav">
+        <button class="nav-item active" data-tab="connect">
+          <span class="nav-dot"></span>连接与参数
+        </button>
+        <button class="nav-item" data-tab="probe">
+          <span class="nav-dot"></span>探针 U 盘配网
+        </button>
+        <button class="nav-item" data-tab="diag">
+          <span class="nav-dot"></span>环境自检与工具
+          <span class="nav-badge hidden" id="diagAlertBadge">!</span>
+        </button>
+        <button class="nav-item" data-tab="guide">
+          <span class="nav-dot"></span>接线与 IDE 指南
+        </button>
+      </nav>
+
+      <div class="sidebar-section">
+        <div class="sidebar-label">
+          <span>配置方案</span>
+          <span class="lock-pill" title="邀请码使用 Windows DPAPI 当前用户密钥加密存储">DPAPI 加密</span>
+        </div>
+        <select id="profileSelect" class="input compact"></select>
+        <div class="btn-row three">
+          <button id="btnSaveProfile" class="btn ghost sm" title="保存当前参数到所选方案">保存</button>
+          <button id="btnNewProfile" class="btn ghost sm" title="另存为新方案">新建</button>
+          <button id="btnDelProfile" class="btn ghost sm danger-text" title="删除当前方案">删除</button>
+        </div>
+        <div class="sidebar-hint" id="configPathHint"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button id="btnTheme" class="btn ghost sm full">切换浅色主题</button>
+        <button id="btnQuit" class="btn ghost sm full danger-text">停止桥接并退出</button>
+      </div>
+    </aside>
+
+    <div class="main-col">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="status-pill idle" id="statusPill">
+            <span class="pulse"></span>
+            <span id="statusText">未连接</span>
+          </div>
+          <span class="topbar-meta" id="topbarMeta">就绪 · 虚拟探针序列号 ESP32S3-NET-0001</span>
+        </div>
+        <div class="topbar-actions">
+          <button id="btnQuickDiag" class="btn ghost sm">快速自检</button>
+          <button id="btnToggleBridge" class="btn primary lg">启动虚拟 USB</button>
+        </div>
+      </header>
+
+      <div class="tun-banner hidden" id="tunBanner">
+        <span class="banner-tag">TUN 提醒</span>
+        <span id="tunBannerText"></span>
+        <button id="btnBannerRelay" class="btn ghost xs">勾选允许中继</button>
+      </div>
+
+      <main class="content">
+        <!-- TAB 1: CONNECT & ALL 17 FLAGS -->
+        <section class="tab-pane active" id="tab-connect">
+          <div class="telemetry-grid">
+            <div class="metric-card">
+              <div class="metric-label">当前链路路径</div>
+              <div class="metric-value" id="metricPath">—</div>
+              <div class="metric-sub mono" id="metricEndpoint">尚未建立连接</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">
+                <span>实时 RTT 延迟</span>
+                <span class="mono muted" id="metricRttCount"></span>
+              </div>
+              <div class="rtt-row">
+                <div class="metric-value mono" id="metricRtt">—</div>
+                <svg id="rttSpark" class="sparkline" viewBox="0 0 140 34" preserveAspectRatio="none"></svg>
+              </div>
+              <div class="metric-sub mono" id="metricPortmap">网关映射：未上报</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">虚拟 USB 协商</div>
+              <div class="metric-value mono" id="metricUSB">512B × 8</div>
+              <div class="metric-sub" id="metricUSBSub">WinUSB (CMSIS-DAP v2) + CDC 串口</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">虚拟探针 / 时长</div>
+              <div class="metric-value mono clickable" id="metricSerial" title="点击复制序列号">ESP32S3-NET-0001</div>
+              <div class="metric-sub mono" id="metricUptime">未运行</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>场景一键预设</h2>
+              <span class="muted">点击套用推荐参数，保留已有邀请码</span>
+            </div>
+            <div class="preset-grid" id="presetGrid"></div>
+          </div>
+
+          <div class="two-col">
+            <div class="card">
+              <div class="card-head">
+                <h2>连接方式与认证</h2>
+                <span class="tag-mono">-tailcat / -discover / -lan</span>
+              </div>
+
+              <div class="segmented" id="modeSegment">
+                <button type="button" class="seg-btn active" data-mode="tailcat">Tailcat 跨网</button>
+                <button type="button" class="seg-btn" data-mode="discover">局域网发现</button>
+                <button type="button" class="seg-btn" data-mode="lan">局域网 IP</button>
+              </div>
+
+              <div id="tailcatFields" class="field-group">
+                <div class="segmented two" id="authModeSegment">
+                  <button type="button" class="seg-btn active" data-auth="pair_key">短配对口令（免插 U 盘 · 推荐）</button>
+                  <button type="button" class="seg-btn" data-auth="invite">完整邀请码 (tc...)</button>
+                </div>
+
+                <div id="pairKeyBox" class="field-group">
+                  <div class="field">
+                    <div class="field-head">
+                      <label for="cfgPairKey">短配对口令 <code class="flag">wifi.txt: pair_key=</code></label>
+                      <div class="inline-actions">
+                        <button type="button" id="btnGenPairKey" class="link-btn">随机生成口令</button>
+                        <button type="button" id="btnCopyRemoteWifi" class="link-btn">复制远端 wifi.txt 模板</button>
+                        <button type="button" id="btnClearPairKey" class="link-btn danger-text hidden">清除已存</button>
+                      </div>
+                    </div>
+                    <div class="secret-wrap">
+                      <input id="cfgPairKey" type="password" class="input mono" autocomplete="off" spellcheck="false" placeholder="输入 6–127 个 UTF-8 字节的口令（需与远端探针 wifi.txt 一致）">
+                      <button type="button" id="btnTogglePairKey" class="btn ghost xs">显示</button>
+                    </div>
+                    <div class="hint" id="pairKeyStatusHint">远端 wifi.txt 填写相同的 pair_key 即可配对。保存时使用 Windows DPAPI 加密。</div>
+                  </div>
+
+                  <details class="nested-details" id="pairDerpDetails">
+                    <summary class="muted clickable-summary">
+                      <span>DERP 中继匹配（探针 wifi.txt 未填 DERP 时保持默认即可）</span>
+                      <span class="tag-mono" id="pairDerpSummaryTag">官方默认 DERP</span>
+                    </summary>
+                    <div style="margin-top:9px; display:flex; flex-direction:column; gap:8px;">
+                      <div class="chip-row">
+                        <button type="button" class="chip" id="btnPairDefaultDerp">官方默认 DERP (tc304a.ipn.dev:443)</button>
+                        <button type="button" class="chip" id="btnPairCustomDerpTpl">自建云服务器模板 (14443 / 13478 / 免证书校验)</button>
+                      </div>
+                      <div class="field-row four" style="margin-bottom:0">
+                        <div class="field">
+                          <label for="cfgPairDerpHost">DERP 主机/IP</label>
+                          <input id="cfgPairDerpHost" type="text" class="input compact mono" placeholder="留空=官方默认">
+                        </div>
+                        <div class="field">
+                          <label for="cfgPairDerpPort">TLS 端口</label>
+                          <input id="cfgPairDerpPort" type="number" min="1" max="65535" class="input compact mono" value="443">
+                        </div>
+                        <div class="field">
+                          <label for="cfgPairStunPort">STUN 端口</label>
+                          <input id="cfgPairStunPort" type="number" min="0" max="65535" class="input compact mono" value="3478">
+                        </div>
+                        <div class="field">
+                          <label class="switch-row inline-sw" style="margin-top:18px; padding:5px 8px;">
+                            <span style="font-size:11.5px">校验证书</span>
+                            <input type="checkbox" id="cfgPairVerifyCert" class="toggle" checked>
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+                  </details>
+                </div>
+
+                <div id="inviteBox" class="field hidden">
+                  <div class="field-head">
+                    <label for="cfgInvite">Tailcat 邀请码 <code class="flag">-invite / stdin</code></label>
+                    <div class="inline-actions">
+                      <button type="button" id="btnImportInvite" class="link-btn">从 U 盘读取 TAILCAT.TXT</button>
+                      <button type="button" id="btnClearInvite" class="link-btn danger-text hidden">清除已存</button>
+                    </div>
+                  </div>
+                  <div class="secret-wrap">
+                    <input id="cfgInvite" type="password" class="input mono" autocomplete="off" spellcheck="false" placeholder="粘贴 tc... 邀请码（通过 stdin 安全传入，不出现在命令行）">
+                    <button type="button" id="btnToggleInvite" class="btn ghost xs">显示</button>
+                  </div>
+                  <div class="hint" id="inviteStatusHint">邀请码包含连接密钥，保存时使用 Windows DPAPI 加密，日志区自动脱敏。</div>
+                </div>
+
+                <div class="switch-list">
+                  <label class="switch-row">
+                    <div>
+                      <div class="sw-title">申请本机网关端口映射 <code class="flag">-gateway-portmap</code></div>
+                      <div class="sw-desc">通过 PCP / NAT-PMP 向路由器申请临时 UDP 端口，手机 4G/5G 热点直连必备。</div>
+                    </div>
+                    <input type="checkbox" id="cfgGatewayPortmap" class="toggle">
+                  </label>
+                  <label class="switch-row">
+                    <div>
+                      <div class="sw-title">无线闪断自动 DERP 兜底 <code class="flag">-allow-relay</code></div>
+                      <div class="sw-desc">开启时优先 P2P UDP 直连，允许 DERP 中继。关闭时先确认直连，再周期性检测路径，检测到中继时断流。两次检测之间仍可能经过中继。</div>
+                    </div>
+                    <input type="checkbox" id="cfgAllowRelay" class="toggle">
+                  </label>
+                </div>
+              </div>
+
+              <div id="discoverFields" class="field-group hidden">
+                <div class="info-box">
+                  启动时向同网段广播 UDP <code>3249</code>（<code>DAPLINK_DISCOVER?</code>）并自动连接首个发现的 ESP32-S3 探针，无需邀请码。
+                </div>
+                <button type="button" id="btnScanLan1" class="btn ghost sm">立即扫描局域网探针</button>
+                <div id="lanProbeList1" class="probe-list"></div>
+              </div>
+
+              <div id="lanFields" class="field-group hidden">
+                <div class="field">
+                  <div class="field-head">
+                    <label for="cfgLanHost">探针局域网 IP / 主机名 <code class="flag">-lan</code></label>
+                    <button type="button" id="btnScanLan2" class="link-btn">扫描并点选</button>
+                  </div>
+                  <input id="cfgLanHost" type="text" class="input mono" placeholder="例如 192.168.1.50">
+                </div>
+                <div id="lanProbeList2" class="probe-list"></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>虚拟 USB 与吞吐性能</h2>
+                <span class="tag-mono">CMSIS-DAP v2 / v1</span>
+              </div>
+
+              <div class="field">
+                <label for="cfgUsbMode">虚拟 USB 协议模式 <code class="flag">-usb-mode</code></label>
+                <select id="cfgUsbMode" class="input">
+                  <option value="winusb">winusb — CMSIS-DAP v2 Bulk（高速，支持异步流水线，推荐）</option>
+                  <option value="hid">hid — CMSIS-DAP v1 Interrupt（64B 固定包长，老 IDE 兜底）</option>
+                </select>
+              </div>
+
+              <div class="field-row two">
+                <div class="field">
+                  <div class="field-head">
+                    <label for="cfgPacketSize">逻辑包长 (B) <code class="flag">-packet-size</code></label>
+                    <span class="mono muted">64–1088</span>
+                  </div>
+                  <input id="cfgPacketSize" type="number" min="64" max="1088" step="16" class="input mono">
+                  <div class="chip-row" id="pktSizeChips">
+                    <button type="button" class="chip" data-size="64">64</button>
+                    <button type="button" class="chip" data-size="512">512 (Keil)</button>
+                    <button type="button" class="chip" data-size="1024">1024</button>
+                    <button type="button" class="chip" data-size="1088">1088 (1KiB 页)</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <div class="field-head">
+                    <label for="cfgPacketCount">流水线深度 <code class="flag">-packet-count</code></label>
+                    <span class="mono muted">1–16</span>
+                  </div>
+                  <input id="cfgPacketCount" type="number" min="1" max="16" step="1" class="input mono">
+                  <div class="chip-row" id="pktCountChips">
+                    <button type="button" class="chip" data-cnt="1">1</button>
+                    <button type="button" class="chip" data-cnt="4">4</button>
+                    <button type="button" class="chip" data-cnt="8">8 (默认)</button>
+                    <button type="button" class="chip" data-cnt="16">16 (高速)</button>
+                  </div>
+                </div>
+              </div>
+              <div class="hint" id="usbPerfHint">Keil MDK 建议使用 512B × 8（严格匹配 USB 2.0 HS Bulk 端点）；OpenOCD / pyOCD 可用 1088B × 16 进一步提速。</div>
+
+              <div class="switch-list">
+                <label class="switch-row">
+                  <div>
+                    <div class="sw-title">挂载虚拟 CDC-ACM 串口 <code class="flag">-with-cdc</code></div>
+                    <div class="sw-desc">同时生成 COM 口透传目标板 GPIO17/18 UART（默认 115200 8N1）。</div>
+                  </div>
+                  <input type="checkbox" id="cfgWithCDC" class="toggle">
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <details class="card accordion" id="advancedCard">
+            <summary class="card-head clickable-summary">
+              <div>
+                <h2>高级网络、USB/IP 与调试参数</h2>
+                <span class="muted">端口、监听地址、自动挂载、usbip.exe 路径、驱动策略、详细日志</span>
+              </div>
+              <span class="chev">展开 / 收起</span>
+            </summary>
+            <div class="accordion-body">
+              <div class="field-row three">
+                <div class="field">
+                  <label for="cfgPort">远端 DAP-MUX 端口 <code class="flag">-port</code></label>
+                  <input id="cfgPort" type="number" min="1" max="65535" class="input mono">
+                </div>
+                <div class="field">
+                  <label for="cfgListen">本机 USB/IP 监听 <code class="flag">-listen</code></label>
+                  <input id="cfgListen" type="text" class="input mono" placeholder="127.0.0.1:3240">
+                </div>
+                <div class="field">
+                  <label for="cfgUsbipBin">usbip.exe 路径 <code class="flag">-usbip-bin</code></label>
+                  <input id="cfgUsbipBin" type="text" class="input mono" placeholder="留空自动查找">
+                </div>
+              </div>
+              <div class="switch-grid three">
+                <label class="switch-row compact-sw">
+                  <div>
+                    <div class="sw-title">自动 attach / detach <code class="flag">-attach</code></div>
+                    <div class="sw-desc">自动挂载要求本机监听端口为 3240。关闭后仅提供本机 USB/IP 服务。</div>
+                  </div>
+                  <input type="checkbox" id="cfgAttach" class="toggle">
+                </label>
+                <label class="switch-row compact-sw">
+                  <div>
+                    <div class="sw-title">缺驱动时自动安装 <code class="flag">-auto-install-driver</code></div>
+                    <div class="sw-desc">未找到 usbip-win2 时尝试安装。</div>
+                  </div>
+                  <input type="checkbox" id="cfgAutoInstall" class="toggle">
+                </label>
+                <label class="switch-row compact-sw">
+                  <div>
+                    <div class="sw-title">输出详细调试日志 <code class="flag">-v</code></div>
+                    <div class="sw-desc">打印 Tailcat DISCO / 端口映射细节。</div>
+                  </div>
+                  <input type="checkbox" id="cfgVerbose" class="toggle">
+                </label>
+              </div>
+            </div>
+          </details>
+
+          <div class="card cmd-card">
+            <div class="card-head">
+              <h2>等效命令行预览（已脱敏）</h2>
+              <button type="button" id="btnCopyCmd" class="btn ghost xs">复制命令</button>
+            </div>
+            <pre class="cmd-pre mono" id="cmdPreview">.\dap-usb.exe -tailcat -gateway-portmap</pre>
+          </div>
+        </section>
+
+        <!-- TAB 2: PROBE USB MSC (wifi.txt, led.txt & TAILCAT.TXT) -->
+        <section class="tab-pane" id="tab-probe">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>探针 U 盘选择（需通过物理 USB 连接 ESP32-S3）</h2>
+                <span class="muted">仅允许读写可移动磁盘上的 wifi.txt、led.txt 与 TAILCAT.TXT</span>
+              </div>
+              <button type="button" id="btnRefreshDrives" class="btn ghost sm">刷新盘符</button>
+            </div>
+            <div class="drive-bar">
+              <select id="probeDriveSelect" class="input mono"></select>
+              <button type="button" id="btnLoadWifi" class="btn ghost sm">读取 wifi.txt</button>
+              <button type="button" id="btnLoadLedTop" class="btn ghost sm">读取 led.txt</button>
+              <button type="button" id="btnLoadInviteToCfg" class="btn primary sm">读取邀请码填入配置</button>
+            </div>
+            <div class="hint" id="driveStatusHint">插上 ESP32-S3 物理 USB 后会自动枚举可移动 U 盘（如 I:）。</div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>wifi.txt 可视化配置</h2>
+                <span class="muted">ESP32-S3 仅支持 2.4 GHz Wi-Fi；保存后需按一次探针 RESET 键生效</span>
+              </div>
+              <div class="inline-actions">
+                <button type="button" id="btnWifiDefaultDerp" class="btn ghost xs">官方默认 DERP</button>
+                <button type="button" id="btnWifiSave" class="btn primary sm">写入 wifi.txt</button>
+              </div>
+            </div>
+
+            <div class="field-row two">
+              <div class="field">
+                <label for="wifiSsid">Wi-Fi 名称 (2.4 GHz) <code class="flag">ssid=</code></label>
+                <input id="wifiSsid" type="text" class="input" placeholder="输入 2.4G Wi-Fi SSID">
+              </div>
+              <div class="field">
+                <div class="field-head">
+                  <label for="wifiPass">Wi-Fi 密码 <code class="flag">pass=</code></label>
+                  <label class="inline-check"><input type="checkbox" id="wifiKeepPass" checked> 留空保留原密码</label>
+                </div>
+                <div class="secret-wrap">
+                  <input id="wifiPass" type="password" class="input" autocomplete="off" placeholder="留空表示保留原密码（读取时不回显明文）">
+                  <button type="button" id="btnToggleWifiPass" class="btn ghost xs">显示</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="field" style="margin-bottom:10px">
+              <div class="field-head">
+                <label for="wifiPairKey">远程短配对口令（异地免插 U 盘 · 推荐） <code class="flag">pair_key=</code></label>
+                <div class="inline-actions">
+                  <label class="inline-check"><input type="checkbox" id="wifiKeepPairKey" checked> 留空保留原口令</label>
+                  <button type="button" id="btnGenWifiPairKey" class="link-btn">随机生成</button>
+                  <button type="button" id="btnSyncPairKeyToConnect" class="link-btn">同步到远程连接页</button>
+                </div>
+              </div>
+              <div class="secret-wrap">
+                <input id="wifiPairKey" type="password" class="input mono" autocomplete="off" spellcheck="false" placeholder="设置 6–127 个 UTF-8 字节的口令，电脑输入相同口令即可配对">
+                <button type="button" id="btnToggleWifiPairKey" class="btn ghost xs">显示</button>
+              </div>
+            </div>
+
+            <div class="field-row three">
+              <div class="field">
+                <label for="wifiPortmap">探针侧端口映射 <code class="flag">portmap=</code></label>
+                <select id="wifiPortmap" class="input">
+                  <option value="lease">lease — 主动申请 PCP/NAT-PMP/UPnP 临时端口（推荐）</option>
+                  <option value="discover">discover — 仅探测网关能力（默认）</option>
+                  <option value="off">off — 关闭探测与租约</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="wifiSntp">SNTP 时间服务器 <code class="flag">sntp=</code></label>
+                <input id="wifiSntp" type="text" class="input mono" placeholder="可选，如 ntp.aliyun.com">
+              </div>
+              <div class="field">
+                <label class="switch-row inline-sw">
+                  <span>启用 Tailcat <code class="flag">tailcat=</code></span>
+                  <input type="checkbox" id="wifiTailcat" class="toggle" checked>
+                </label>
+              </div>
+            </div>
+
+            <div class="divider"></div>
+            <div class="sub-heading">自建 DERP + STUN 服务器（留空则使用默认 DERP）</div>
+            <div class="field-row four">
+              <div class="field">
+                <label for="wifiDerpHost">DERP 主机/IP <code class="flag">derp_host=</code></label>
+                <input id="wifiDerpHost" type="text" class="input mono" placeholder="留空或填域名/IP">
+              </div>
+              <div class="field">
+                <label for="wifiDerpPort">DERP TLS 端口 <code class="flag">derp_port=</code></label>
+                <input id="wifiDerpPort" type="number" min="1" max="65535" class="input mono" value="443">
+              </div>
+              <div class="field">
+                <label for="wifiStunPort">STUN UDP 端口 <code class="flag">stun_port=</code></label>
+                <input id="wifiStunPort" type="number" min="0" max="65535" class="input mono" value="3478">
+              </div>
+              <div class="field">
+                <label class="switch-row inline-sw">
+                  <span>校验证书 <code class="flag">verify_cert=</code></span>
+                  <input type="checkbox" id="wifiVerifyCert" class="toggle" checked>
+                </label>
+                <div class="hint">自签名 IP 证书请关闭 (0)。</div>
+              </div>
+            </div>
+
+            <details class="nested-details" style="margin-top:6px">
+              <summary class="muted clickable-summary">高级网络选项（固定 DERP IPv4 跳过 DNS）</summary>
+              <div class="field-row two" style="margin-top:10px">
+                <div class="field">
+                  <label for="wifiDerpIp">固定 DERP IPv4 <code class="flag">derp_ip=</code></label>
+                  <input id="wifiDerpIp" type="text" class="input mono" placeholder="可选 IPv4">
+                </div>
+              </div>
+            </details>
+            <div class="hint" id="wifiSaveHint"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>led.txt 状态灯独立配置 <code class="flag">WS2812B · GPIO10</code></h2>
+                <span class="muted">独立保存在探针 U 盘 led.txt（不配置 Wi-Fi 也可单独使用；保存后按 RESET 生效）</span>
+              </div>
+              <div class="inline-actions">
+                <button type="button" id="btnLoadLed" class="btn ghost xs">读取 led.txt</button>
+                <button type="button" id="btnCopyLedTxt" class="btn ghost xs">复制 led.txt 内容</button>
+                <button type="button" id="btnLedSave" class="btn primary sm">写入 led.txt</button>
+              </div>
+            </div>
+
+            <div class="chip-row" style="margin-top:0; margin-bottom:10px">
+              <button type="button" class="chip" data-led-preset="default">默认标准 (25%)</button>
+              <button type="button" class="chip" data-led-preset="cyber">赛博霓虹 (35%)</button>
+              <button type="button" class="chip" data-led-preset="soft">柔和护眼 (12%)</button>
+              <button type="button" class="chip" data-led-preset="off">夜间熄灯 (0%)</button>
+            </div>
+
+            <div class="led-bright-row">
+              <label for="wifiLedBrightness">全局亮度 <code class="flag">brightness=</code></label>
+              <input id="wifiLedBrightness" type="range" min="0" max="100" step="1" value="25" class="led-slider">
+              <span id="wifiLedBrightnessVal" class="mono tag-mono">25%</span>
+            </div>
+
+            <div class="led-color-grid">
+              <label class="led-swatch-card">
+                <input type="color" id="wifiLedUsb" value="#2266FF">
+                <div class="led-meta">
+                  <span class="led-title">有线 USB 待机 <code class="flag">usb=</code></span>
+                  <span class="led-sub mono" id="wifiLedUsbHex">#2266FF · 常亮</span>
+                </div>
+              </label>
+              <label class="led-swatch-card">
+                <input type="color" id="wifiLedWifi" value="#FFB800">
+                <div class="led-meta">
+                  <span class="led-title">配网连接中 <code class="flag">wifi=</code></span>
+                  <span class="led-sub mono" id="wifiLedWifiHex">#FFB800 · 快呼吸</span>
+                </div>
+              </label>
+              <label class="led-swatch-card">
+                <input type="color" id="wifiLedReady" value="#00CC44">
+                <div class="led-meta">
+                  <span class="led-title">无线就绪待机 <code class="flag">ready=</code></span>
+                  <span class="led-sub mono" id="wifiLedReadyHex">#00CC44 · 慢呼吸</span>
+                </div>
+              </label>
+              <label class="led-swatch-card">
+                <input type="color" id="wifiLedLinked" value="#00E5FF">
+                <div class="led-meta">
+                  <span class="led-title">上位机已连接 <code class="flag">linked=</code></span>
+                  <span class="led-sub mono" id="wifiLedLinkedHex">#00E5FF · 常亮</span>
+                </div>
+              </label>
+              <label class="led-swatch-card">
+                <input type="color" id="wifiLedDebug" value="#AA00FF">
+                <div class="led-meta">
+                  <span class="led-title">SWD 调试通信 <code class="flag">debug=</code></span>
+                  <span class="led-sub mono" id="wifiLedDebugHex">#AA00FF · 高频闪烁</span>
+                </div>
+              </label>
+              <label class="led-swatch-card">
+                <input type="color" id="wifiLedProg" value="#FF5500">
+                <div class="led-meta">
+                  <span class="led-title">拖拽烧录固件 <code class="flag">prog=</code></span>
+                  <span class="led-sub mono" id="wifiLedProgHex">#FF5500 · 快脉冲</span>
+                </div>
+              </label>
+              <label class="led-swatch-card">
+                <input type="color" id="wifiLedError" value="#FF1122">
+                <div class="led-meta">
+                  <span class="led-title">烧录/目标异常 <code class="flag">error=</code></span>
+                  <span class="led-sub mono" id="wifiLedErrorHex">#FF1122 · 双闪告警</span>
+                </div>
+              </label>
+            </div>
+            <div class="hint" id="ledSaveHint" style="margin-top:8px">探针首次启动会自动在 U 盘生成默认 led.txt，可直接读取修改或写入新配色。</div>
+          </div>
+        </section>
+
+        <!-- TAB 3: DIAGNOSTICS & SYSTEM TOOLS -->
+        <section class="tab-pane" id="tab-diag">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>系统环境自检</h2>
+                <span class="muted" id="diagTimestamp">点击刷新检测驱动、防火墙、路由与端口状态</span>
+              </div>
+              <div class="inline-actions">
+                <button type="button" id="btnRunDiag" class="btn primary sm">重新检测</button>
+              </div>
+            </div>
+
+            <div class="diag-grid">
+              <div class="diag-item">
+                <div class="diag-head">
+                  <span class="diag-title">核心程序 dap-usb.exe</span>
+                  <span class="pill" id="diagBridgePill">待检测</span>
+                </div>
+                <div class="diag-body mono" id="diagBridgeInfo">—</div>
+              </div>
+              <div class="diag-item">
+                <div class="diag-head">
+                  <span class="diag-title">虚拟 USB 驱动 (usbip-win2)</span>
+                  <span class="pill" id="diagUsbipPill">待检测</span>
+                </div>
+                <div class="diag-body mono" id="diagUsbipInfo">—</div>
+                <div class="diag-actions">
+                  <button type="button" id="btnUpdateDriver" class="btn ghost xs">管理员安装 / 更新驱动 (-update-driver)</button>
+                </div>
+              </div>
+              <div class="diag-item">
+                <div class="diag-head">
+                  <span class="diag-title">Windows 防火墙入站 UDP</span>
+                  <span class="pill" id="diagFwPill">待检测</span>
+                </div>
+                <div class="diag-body" id="diagFwInfo">—</div>
+                <div class="diag-actions">
+                  <button type="button" id="btnAddFwRule" class="btn ghost xs">管理员一键添加放行规则</button>
+                  <button type="button" id="btnCopyFwCmd" class="btn ghost xs">复制命令</button>
+                </div>
+              </div>
+              <div class="diag-item">
+                <div class="diag-head">
+                  <span class="diag-title">默认 IPv4 路由 / TUN 检测</span>
+                  <span class="pill" id="diagTunPill">待检测</span>
+                </div>
+                <div class="diag-body" id="diagTunInfo">—</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="two-col">
+            <div class="card">
+              <div class="card-head">
+                <h2>已挂载的 USB/IP 虚拟端口</h2>
+                <button type="button" id="btnDetachAllLocal" class="btn ghost xs danger-text">卸载全部 127.0.0.1 挂载</button>
+              </div>
+              <div id="diagPortsList" class="list-box">暂无挂载端口</div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>当前系统 COM 串口与路由</h2>
+              </div>
+              <div class="sub-heading">COM 串口</div>
+              <div id="diagSerialList" class="list-box">—</div>
+              <div class="sub-heading" style="margin-top:12px">默认路由 (0.0.0.0/0)</div>
+              <div id="diagRouteList" class="list-box">—</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: GUIDE -->
+        <section class="tab-pane" id="tab-guide">
+          <div class="two-col">
+            <div class="card">
+              <div class="card-head"><h2>ESP32-S3 硬件接线</h2></div>
+              <table class="mini-table">
+                <thead><tr><th>信号</th><th>ESP32-S3 引脚</th><th>说明</th></tr></thead>
+                <tbody>
+                  <tr><td class="mono">SWCLK</td><td class="mono">GPIO7</td><td>接目标板 SWCLK</td></tr>
+                  <tr><td class="mono">SWDIO</td><td class="mono">GPIO5 / GPIO6</td><td>V2 板上 GPIO5 输入与 GPIO6 输出接 U5 (SN74LVC1T45) 的 A 侧。目标板 SWDIO 接探针的 SWDIO 引脚（B 侧）。</td></tr>
+                  <tr><td class="mono">SWD_DIR</td><td class="mono">GPIO9</td><td>板内连接 U5 的 DIR，1 为 A→B，0 为 B→A，无需接到目标板。</td></tr>
+                  <tr><td class="mono">nRST</td><td class="mono">GPIO3</td><td>目标复位脚（可选推荐）</td></tr>
+                  <tr><td class="mono">UART TX / RX</td><td class="mono">GPIO17 / GPIO18</td><td>接目标 RX / TX（默认 115200 8N1）</td></tr>
+                  <tr><td class="mono">GND</td><td class="mono">GND</td><td>必须与目标板共地</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2>探针序列号区分</h2></div>
+              <ul class="bullet-list">
+                <li><strong>无线虚拟探针</strong>：<code class="mono">ESP32S3-NET-0001</code>（VID:PID <code>0D28:0204</code>）</li>
+                <li><strong>物理有线探针</strong>：<code class="mono">ESP32S3-0001</code>（同时插 USB 时注意区分）</li>
+                <li><strong>Keil µVision</strong>：Options → Debug 选 <code>CMSIS-DAP Debugger</code> → Settings 选 <code>ESP32S3-NET-0001</code> 与 <code>SW</code>，包长保持 <code>512B × 8</code>。</li>
+                <li><strong>刷机进 ROM 模式</strong>：按住 <code>BOOT</code> → 点按 <code>RESET</code> → 松开 <code>BOOT</code>。</li>
+              </ul>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>OpenOCD 一键烧录命令示例（STM32F0）</h2>
+              <button type="button" id="btnCopyOcd" class="btn ghost xs">复制命令</button>
+            </div>
+            <pre class="cmd-pre mono" id="ocdSample">D:\OpenOCD\bin\openocd.exe -s D:/OpenOCD/openocd/scripts -c "adapter driver cmsis-dap; cmsis-dap backend usb_bulk; adapter serial ESP32S3-NET-0001; transport select swd" -f target/stm32f0x.cfg -c "program firmware.bin 0x08000000 verify reset exit"</pre>
+          </div>
+        </section>
+      </main>
+
+      <section class="log-dock" id="logDock">
+        <div class="log-bar">
+          <div class="log-bar-left">
+            <button type="button" id="btnToggleLog" class="btn ghost xs">日志</button>
+            <span class="mono muted" id="logCount">0 行</span>
+            <select id="logLevelFilter" class="input xs">
+              <option value="all">全部级别</option>
+              <option value="ok">成功 / 直连</option>
+              <option value="warn">警告 / 中继</option>
+              <option value="err">仅错误</option>
+            </select>
+            <input id="logSearch" type="text" class="input xs" placeholder="过滤关键字...">
+          </div>
+          <div class="log-bar-right">
+            <label class="inline-check"><input type="checkbox" id="logAutoScroll" checked> 自动滚动</label>
+            <button type="button" id="btnCopyLogs" class="btn ghost xs">复制脱敏日志</button>
+            <button type="button" id="btnClearLogs" class="btn ghost xs">清空</button>
+          </div>
+        </div>
+        <div class="log-body mono" id="logBody"></div>
+      </section>
+    </div>
+  </div>
+
+  <!-- Save As / New Profile Modal -->
+  <div class="modal-backdrop hidden" id="profileModal">
+    <div class="modal">
+      <h3>新建配置方案</h3>
+      <div class="field">
+        <label for="newProfileName">方案名称</label>
+        <input id="newProfileName" type="text" class="input" placeholder="例如：公司板子 OpenOCD 高速">
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="btnModalCancel" class="btn ghost sm">取消</button>
+        <button type="button" id="btnModalConfirm" class="btn primary sm">保存方案</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,46 +1,35 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-dist/
-build/
-*.spec
-
-# IDE
+# IDE & OS
 .vscode/
 .idea/
 .claude/
+.local/
+.DS_Store
+Thumbs.db
 
-# PlatformIO
+# PlatformIO & ESP-IDF
 .pio/
 .deps/
-
-# ESP-IDF
 managed_components/
 dependencies.lock
+build/
+build-idf/
 build.log
+compile_commands.json
 sdkconfig
 sdkconfig.old
 sdkconfig.esp32s3-idf
 
-# Node.js
-node_modules/
-package-lock.json
+# Go build outputs in source directory
+pc-dap-usb/dap-usb
+pc-dap-usb/dap-usb.exe
+pc-dap-usb/dap-usb-gui
+pc-dap-usb/dap-usb-gui.exe
 
-# Config files (user-specific)
-pc-tools/config.ini
-pc-bridge/config.ini
+# Release binaries (kept on disk, not in git)
+DAPLink-USB-Windows-x64/**/*.exe
+DAPLink-USB-Windows-x64/**/*.bin
+DAPLink-USB-Windows-x64.zip
 
-# Local credentials and runtime logs
+# Local credentials & runtime logs
 *.pem
 log.txt
-
-# Binary tools (user should download separately)
-pc-tools/elaphureLink_Windows_x64_release/
-pc-tools/pip
-pc-tools/python
-
-# OS
-.DS_Store
-Thumbs.db

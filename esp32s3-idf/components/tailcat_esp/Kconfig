@@ -1,0 +1,44 @@
+menu "DAPLink Tailcat Transport"
+
+config DAPLINK_TAILCAT_ENABLE
+    bool "Enable Tailcat (control-plane-free WireGuard + DERP + DISCO) transport"
+    default y
+    select LWIP_IPV6
+    help
+        Enables a lightweight C implementation of the tailscale/tailcat server
+        data plane on ESP32-S3 (WireGuard over IPv6 + DERP rendezvous + DISCO/STUN
+        UDP NAT traversal), eliminating any self-hosted relay server.
+
+config DAPLINK_TAILCAT_DERP_HOST
+    string "Default Tailcat DERP relay hostname"
+    depends on DAPLINK_TAILCAT_ENABLE
+    default "tc304a.ipn.dev"
+    help
+        Default DERP rendezvous server hostname embedded into the tc... invite.
+        Can be overridden at runtime via /usb/wifi.txt (derp_host=...).
+
+config DAPLINK_TAILCAT_DERP_PORT
+    int "Default Tailcat DERP TLS port"
+    depends on DAPLINK_TAILCAT_ENABLE
+    default 443
+    range 1 65535
+
+config DAPLINK_TAILCAT_STUN_PORT
+    int "Default Tailcat STUN UDP port"
+    depends on DAPLINK_TAILCAT_ENABLE
+    default 3478
+    range 0 65535
+
+config DAPLINK_TAILCAT_VERIFY_CERT
+    bool "Verify DERP TLS certificates with ESP-IDF CA bundle"
+    depends on DAPLINK_TAILCAT_ENABLE
+    default y
+    help
+        Disable only when testing against a local self-signed DERP server.
+
+config DAPLINK_TAILCAT_SNTP_SERVER
+    string "Primary SNTP server for TLS & WireGuard time sync"
+    depends on DAPLINK_TAILCAT_ENABLE
+    default "ntp.aliyun.com"
+
+endmenu

@@ -43,7 +43,7 @@ const tusb_desc_device_t kDeviceDescriptor = {
     .bMaxPacketSize0 = CFG_TUD_ENDPOINT0_SIZE,
     .idVendor = board_config::kUsbVendorId,
     .idProduct = board_config::kUsbProductId,
-    .bcdDevice = 0x0100,
+    .bcdDevice = 0x0101,
     .iManufacturer = 0x01,
     .iProduct = 0x02,
     .iSerialNumber = 0x03,
@@ -60,10 +60,10 @@ const uint8_t kConfigurationDescriptor[] = {
 const char *kStringDescriptor[] = {
     (const char[]){0x09, 0x04},
     "ARM",
-    "DAPLink CMSIS-DAP",
+    "DAPLink CMSIS-DAP (USB)",
     "ESP32S3-0001",
-    "CMSIS-DAP v2",
-    "CDC Serial",
+    "CMSIS-DAP v2 (USB)",
+    "DAPLink CDC Serial (USB)",
     "DAPLink MSC",
 };
 

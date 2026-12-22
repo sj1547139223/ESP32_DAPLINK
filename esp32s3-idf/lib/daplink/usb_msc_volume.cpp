@@ -276,6 +276,7 @@ void scan_and_process_once()
         std::string parse_error;
         if (parse_file(hex_path.c_str(), image, parse_error) != ESP_OK) {
             ESP_LOGE(kTag, "Hex parse failed: %s", parse_error.c_str());
+            board_config::notify_error(8000);
             write_status_files("PARSE FAILED", parse_error + "\n", false);
             continue;
         }
@@ -283,6 +284,7 @@ void scan_and_process_once()
         target_probe::TargetInfo target;
         if (target_probe::probe(target) != ESP_OK) {
             ESP_LOGE(kTag, "Target probe failed");
+            board_config::notify_error(8000);
             write_status_files("PROBE FAILED", "Unable to probe target over SWD.\n", false);
             continue;
         }
@@ -314,12 +316,14 @@ void scan_and_process_once()
         board_config::set_activity_state(board_config::ActivityState::kIdle);
         if (prog_err != ESP_OK) {
             ESP_LOGE(kTag, "Programming failed: %s", esp_err_to_name(prog_err));
+            board_config::notify_error(8000);
             write_status_files("PROGRAM FAILED",
                                std::string("Algorithm: ") + selection.algorithm_name + "\nTarget: " + target.name + "\n",
                                false);
             continue;
         }
 
+        board_config::clear_error();
         ESP_LOGI(kTag, "Programming succeeded! Deleting hex files.");
         delete_hex_files();
         write_status_files("PROGRAM OK",

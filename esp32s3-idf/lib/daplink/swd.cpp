@@ -11,6 +11,7 @@
 #include "esp_cpu.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #include "esp_attr.h"
 
@@ -26,9 +27,11 @@ constexpr uint32_t kDefaultClockHz = 1000000;
 static_assert(static_cast<int>(board_config::kSwclkPin) < 32, "SWCLK pin must be < 32");
 static_assert(static_cast<int>(board_config::kSwdOutputPin) < 32, "SWD OUT pin must be < 32");
 static_assert(static_cast<int>(board_config::kSwdInputPin) < 32, "SWD IN pin must be < 32");
+static_assert(static_cast<int>(board_config::kSwdDirPin) < 32, "SWD DIR pin must be < 32");
 
 constexpr uint32_t kSwclkMask = (1UL << static_cast<uint32_t>(board_config::kSwclkPin));
 constexpr uint32_t kSwdOutMask = (1UL << static_cast<uint32_t>(board_config::kSwdOutputPin));
+constexpr uint32_t kSwdDirMask = (1UL << static_cast<uint32_t>(board_config::kSwdDirPin));
 constexpr uint32_t kSwdInShift = static_cast<uint32_t>(board_config::kSwdInputPin);
 
 uint32_t g_clock_hz = kDefaultClockHz;
@@ -40,6 +43,8 @@ bool g_data_phase = false; // Generate data phase on FAULT/WAIT
 uint32_t g_idle_cycles = 8; // Idle cycles after each transfer
 uint16_t g_wait_retry = 100; // WAIT retry count
 SemaphoreHandle_t g_swd_mutex = nullptr;
+const std::atomic<uint32_t> *g_abort_generation = nullptr;
+uint32_t g_initial_generation = 0;
 
 IRAM_ATTR static inline void delay_half_period()
 {
@@ -71,15 +76,22 @@ inline void set_swd_out(int level)
     }
 }
 
-// Fast tristate control for SWDIO output.
-inline void swd_out_enable()
+// Fast tristate + SN74LVC1T45 (U5) direction control for SWDIO.
+// Host->Target (A->B): switch U5 DIR HIGH first (wait ~25ns across R19=1k RC so U5 Port A
+// releases), then enable ESP32 GPIO6 output driver.
+IRAM_ATTR inline void swd_out_enable()
 {
-    GPIO.enable_w1ts = (1UL << board_config::kSwdOutputPin);
+    GPIO.out_w1ts = kSwdDirMask;
+    asm volatile("nop; nop; nop; nop;");
+    GPIO.enable_w1ts = kSwdOutMask;
 }
 
-inline void swd_out_disable()
+// Target->Host (B->A): tristate ESP32 GPIO6 output driver first, then switch U5 DIR LOW
+// so U5 Port A drives GPIO5 (SWD_IN) without contention.
+IRAM_ATTR inline void swd_out_disable()
 {
-    GPIO.enable_w1tc = (1UL << board_config::kSwdOutputPin);
+    GPIO.enable_w1tc = kSwdOutMask;
+    GPIO.out_w1tc = kSwdDirMask;
 }
 
 inline int get_swd_in()
@@ -158,6 +170,11 @@ IRAM_ATTR swd::TransferResult transfer(bool ap, bool read, uint8_t addr, uint32_
     uint8_t fault_retries = 1;  // Auto-retry once on FAULT (clear STICKYERR + retry)
 
     do {
+        if (swd::transfer_aborted()) {
+            result.ack = kAckWait;
+            result.error = ESP_ERR_TIMEOUT;
+            return result;
+        }
         swd_out_enable();
         write_bits(request, 8);
 
@@ -187,7 +204,7 @@ IRAM_ATTR swd::TransferResult transfer(bool ap, bool read, uint8_t addr, uint32_
         set_swd_out(1);
 
         // FAULT: clear STICKYERR via ABORT and retry
-        if (result.ack == kAckFault && fault_retries > 0) {
+        if (result.ack == kAckFault && fault_retries > 0 && !swd::transfer_aborted()) {
             --fault_retries;
             // Write ABORT register (DP addr 0x00) to clear STICKYERR
             // Inline abort: request + turnaround + ACK + turnaround + data + parity
@@ -227,6 +244,9 @@ IRAM_ATTR swd::TransferResult transfer(bool ap, bool read, uint8_t addr, uint32_
             return result;
         }
         --retries_left;
+        if ((g_wait_retry - retries_left) % 256 == 0) {
+            vTaskDelay(1);
+        }
     } while (true);
 
     // ACK OK — handle data phase
@@ -280,10 +300,23 @@ IRAM_ATTR swd::TransferResult transfer(bool ap, bool read, uint8_t addr, uint32_
 
 namespace swd {
 
+void set_abort_source(const std::atomic<uint32_t> *generation, uint32_t initial)
+{
+    g_abort_generation = generation;
+    g_initial_generation = initial;
+}
+
+IRAM_ATTR bool transfer_aborted()
+{
+    return g_abort_generation &&
+           g_abort_generation->load(std::memory_order_relaxed) != g_initial_generation;
+}
+
 esp_err_t init()
 {
     if (!g_swd_mutex) {
         g_swd_mutex = xSemaphoreCreateMutex();
+        if (!g_swd_mutex) return ESP_ERR_NO_MEM;
     }
     return set_clock_hz(kDefaultClockHz);
 }
@@ -405,6 +438,11 @@ TransferResult write_abort(uint32_t value)
     uint16_t retries_left = g_wait_retry;
 
     do {
+        if (transfer_aborted()) {
+            result.ack = kAckWait;
+            result.error = ESP_ERR_TIMEOUT;
+            return result;
+        }
         swd_out_enable();
         write_bits(request, 8);
 
@@ -428,6 +466,9 @@ TransferResult write_abort(uint32_t value)
             break;  // Can't retry, force data phase anyway
         }
         --retries_left;
+        if ((g_wait_retry - retries_left) % 256 == 0) {
+            vTaskDelay(1);
+        }
     } while (true);
 
     // ALWAYS complete data phase for ABORT register.

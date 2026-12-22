@@ -4,30 +4,29 @@
 
 namespace wifi_debug {
 
-// Initialize WiFi and start debug services.
-// Reads wifi.txt from USB drive for SSID/password/relay config.
-// Returns ESP_OK even if WiFi is not configured (feature disabled).
+// Reads /usb/wifi.txt (applying WS2812B LED settings and optional Wi-Fi / Tailcat settings),
+// starts Wi-Fi STA, DAP-MUX server, and Tailcat tunnel if configured.
 esp_err_t init();
 
-// Poll WiFi debug connections (call from main loop).
-void poll();
-
-// Check if WiFi is connected.
+// Check if Wi-Fi STA has obtained an IPv4 address.
 bool is_connected();
 
-// Get device pairing code (6-char string). Empty if not generated yet.
+// Get deterministic 6-character device code derived from MAC address.
 const char *get_device_code();
 
-// Get device IP address string. Empty if not connected.
+// Get station IPv4 address string (empty if not connected).
 const char *get_ip_str();
 
-// Check if WiFi is configured (wifi.txt found).
+// Get Tailcat self-contained invite string ("tc...").
+const char *get_tailcat_invite();
+
+// True if Tailcat mode is enabled in wifi.txt (default true).
+bool is_tailcat_enabled();
+
+// True if Tailcat DERP + WireGuard IPv6 tunnel is ready.
+bool is_tailcat_ready();
+
+// True if Wi-Fi SSID was configured in /usb/wifi.txt.
 bool is_configured();
-
-// Send RTT data to WiFi TCP clients (if any connected on RTT port).
-void rtt_send(const uint8_t *data, size_t length);
-
-// Receive RTT data from WiFi TCP (host → target).
-size_t rtt_recv(uint8_t *buffer, size_t buffer_size);
 
 } // namespace wifi_debug
