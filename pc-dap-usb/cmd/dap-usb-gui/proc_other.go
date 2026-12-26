@@ -22,14 +22,14 @@ func sendGracefulBreak(pid int) error {
 	return p.Signal(syscall.SIGINT)
 }
 
-func winGetDriveType(string) uint32    { return 0 }
-func winGetVolumeLabel(string) string  { return "" }
+func winGetDriveType(string) uint32   { return 0 }
+func winGetVolumeLabel(string) string { return "" }
 func shellExecuteRunAs(string, string, string) error {
 	return errors.New("仅支持在 Windows 上执行 UAC 提权操作")
 }
 func shellExecuteRunAsHidden(string, string, string) error {
 	return errors.New("仅支持在 Windows 上执行 UAC 提权操作")
 }
-func listWindowsSerialPorts() []SerialPortInfo             { return nil }
-func listWindowsDefaultRoutes() []RouteInfo                { return nil }
-func checkWindowsFirewallRule(string) (bool, string)       { return false, "" }
+func listWindowsSerialPorts() []SerialPortInfo       { return nil }
+func listWindowsDefaultRoutes() []RouteInfo          { return nil }
+func checkWindowsFirewallRule(string) (bool, string) { return false, "" }

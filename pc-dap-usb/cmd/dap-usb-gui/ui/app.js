@@ -16,6 +16,32 @@
     diag: null,
     activePresetId: null,
     sse: null,
+    flash: {
+      channel: 'auto',
+      usbProbes: [],
+      chips: [],
+      selectedChipId: '',
+      algos: [],
+      catalog: [],
+      algoDir: '',
+      loadedImage: null,
+      readImage: null,
+      chip: null,
+      protection: null,
+      busy: false,
+      chipResolveSeq: 0,
+      resolving: 0,
+      rebasePending: false,
+      hexView: {
+        source: 'loaded',
+        mode: 'dump',
+        segIndex: 0,
+        offset: 0,
+        limit: 4096,
+        lastData: null,
+        lastFindQuery: '',
+      },
+    },
   };
 
   const $ = (id) => document.getElementById(id);
@@ -572,6 +598,13 @@
       if ($('logAutoScroll').checked) body.scrollTop = body.scrollHeight;
     }
     $('logCount').textContent = `${state.logs.length} 行`;
+    if (entry && entry.msg) {
+      if (state.flash.resolving && entry.msg.startsWith('[Chip] ')) {
+        $('chipAlgoStrategyHint').textContent = entry.msg.slice(7);
+      } else if (state.flash.pullingAlgo && entry.msg.startsWith('[Algo] ')) {
+        $('algoDirHint').textContent = entry.msg.slice(7);
+      }
+    }
   }
 
   function connectSSE() {
@@ -584,6 +617,7 @@
         if (msg.type === 'status' && msg.status) renderStatus(msg.status);
         else if (msg.type === 'log' && msg.log) appendLog(msg.log);
         else if (msg.type === 'clear') { state.logs = []; renderAllLogs(); }
+        else if (msg.type === 'flash_progress' && msg.flash) renderFlashProgress(msg.flash);
       } catch (_) {}
     };
     es.onerror = () => {
@@ -976,6 +1010,1024 @@
     if (tab === 'probe') {
       api('/api/probe/drives').then((r) => populateDrives(r.drives || [])).catch(() => {});
     }
+    if (tab === 'flash') {
+      refreshUsbProbes(true);
+    }
+  }
+
+  // ==================== HEX FLASHING, PROTECTION & ALGO REPO ====================
+
+  function fmtHexAddr(v) {
+    if (typeof v !== 'number' || Number.isNaN(v)) return '0x00000000';
+    return '0x' + (v >>> 0).toString(16).toUpperCase().padStart(8, '0');
+  }
+
+  function arrayBufferToBase64(buf) {
+    const bytes = new Uint8Array(buf);
+    const chunk = 0x8000;
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return window.btoa(binary);
+  }
+
+  function setFlashBusy(busy, allowCancel = true) {
+    state.flash.busy = busy;
+    $('btnStartFlash').disabled = busy;
+    $('btnProbeTarget').disabled = busy;
+    $('btnReadProt').disabled = busy;
+    $('btnApplyProtOnly').disabled = busy;
+    $('btnQuickUnlockChip').disabled = busy;
+    $('btnReadChipFlash').disabled = busy;
+    $('btnResolveChipAlgo').disabled = busy;
+    $('btnCancelFlash').disabled = !busy || !allowCancel;
+    if (!busy && state.flash.rebasePending) {
+      rebaseLoadedBinIfNeeded(true);
+    }
+  }
+
+  function renderLoadedFirmwareCard(img, crc32, segCount, fromRead = false) {
+    if (!img) return;
+    const isBin = img.format === 'bin';
+    $('binAddrField').classList.toggle('hidden', !isBin);
+    if (isBin && typeof img.lowestAddress === 'number') {
+      $('flashBinAddr').value = fmtHexAddr(img.lowestAddress);
+    }
+    $('hexDropZone').classList.add('loaded');
+    $('hexFormatBadge').textContent = img.format === 'ihex' ? 'Intel HEX' : 'RAW BIN';
+    const prefix = fromRead ? '已加载（来自芯片读出）：' : '已加载：';
+    const segText = segCount ? ` · ${segCount} 段` : '';
+    $('hexDropTitle').textContent = `${prefix}${img.fileName} (${(img.totalBytes / 1024).toFixed(2)} KB${segText})`;
+    $('hexDropMeta').textContent = `地址范围 ${fmtHexAddr(img.lowestAddress)} – ${fmtHexAddr(img.highestAddress)}${crc32 ? ' · CRC32=' + crc32 : ''}${img.entryAddress != null ? ' · Entry=' + fmtHexAddr(img.entryAddress) : ''}`;
+    $('flashMetricHex').textContent = `${(img.totalBytes / 1024).toFixed(1)} KB (${fromRead ? 'READ' : (img.format || 'HEX').toUpperCase()})`;
+  }
+
+  async function rebaseLoadedBinIfNeeded(silent = false) {
+    if (!state.flash.loadedImage || state.flash.loadedImage.format !== 'bin') return;
+    if (state.flash.busy) {
+      state.flash.rebasePending = true;
+      return;
+    }
+    state.flash.rebasePending = false;
+    const addrStr = $('flashBinAddr').value.trim();
+    if (!addrStr) return;
+    try {
+      const res = await api('/api/flash/rebase-bin', {
+        method: 'POST',
+        body: {
+          binBaseAddr: addrStr,
+          mode: state.flash.hexView.mode || 'dump',
+        },
+      });
+      state.flash.loadedImage = res.image;
+      renderLoadedFirmwareCard(res.image, res.crc32, res.segmentCount, false);
+      if (state.flash.hexView.source === 'loaded' && res.hexView) {
+        renderHexViewport(res.hexView);
+      }
+      if (!silent) {
+        toast(`BIN 基址已更新为 ${fmtHexAddr(res.image.lowestAddress)}`, 'ok');
+      }
+    } catch (e) {
+      toast(e.message, 'err');
+    }
+  }
+
+  function renderChipSelector(filterText = '') {
+    const sel = $('flashChipSelect');
+    const prev = state.flash.selectedChipId || sel.value || '';
+    const q = (filterText || '').trim().toLowerCase();
+    const tokens = q ? q.split(/\s+/) : [];
+    sel.innerHTML = '';
+
+    const autoOpt = document.createElement('option');
+    autoOpt.value = '';
+    autoOpt.textContent = '自动探测（连接芯片时识别或手动选择型号）';
+    sel.appendChild(autoOpt);
+
+    const groups = new Map();
+    (state.flash.chips || []).forEach((c) => {
+      if (tokens.length) {
+        const hay = `${c.id} ${c.name} ${c.vendor} ${c.series} ${c.core}`.toLowerCase();
+        if (!tokens.every((t) => hay.includes(t))) return;
+      }
+      const key = `${c.series} · ${c.vendor}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(c);
+    });
+
+    groups.forEach((items, groupLabel) => {
+      const og = document.createElement('optgroup');
+      og.label = groupLabel;
+      items.forEach((c) => {
+        const opt = document.createElement('option');
+        opt.value = c.id;
+        const directTag = c.hasBuiltinDirect ? ' [支持直驱]' : '';
+        opt.textContent = `${c.name}${directTag}`;
+        if (c.id === prev) opt.selected = true;
+        og.appendChild(opt);
+      });
+      sel.appendChild(og);
+    });
+
+    if (prev && !Array.from(sel.options).some((o) => o.value === prev)) {
+      const customOpt = document.createElement('option');
+      customOpt.value = prev;
+      customOpt.textContent = `自定义型号：${prev}`;
+      customOpt.selected = true;
+      sel.appendChild(customOpt);
+    }
+  }
+
+  function applyChipDefaultsToForm(chip) {
+    if (!chip) return;
+    if (chip.flashBase !== undefined) {
+      const hexBase = fmtHexAddr(chip.flashBase);
+      $('readFlashAddr').value = hexBase;
+      // Preserve a user-customized BIN offset when a .bin is already loaded, unless still at a default base.
+      const curBin = $('flashBinAddr').value.trim().toUpperCase();
+      const hasLoadedBin = !!(state.flash.loadedImage && state.flash.loadedImage.format === 'bin');
+      if (!hasLoadedBin || curBin === '' || curBin === '0X08000000' || curBin === '0X00000000') {
+        $('flashBinAddr').value = hexBase;
+        if (hasLoadedBin && curBin !== hexBase.toUpperCase()) {
+          rebaseLoadedBinIfNeeded(true);
+        }
+      }
+    }
+    if (chip.flashSizeKB > 0) {
+      const bytes = chip.flashSizeKB * 1024;
+      const lenSel = $('readFlashLen');
+      const hasOpt = Array.from(lenSel.options).some((o) => parseInt(o.value, 10) === bytes);
+      if (hasOpt) {
+        lenSel.value = String(bytes);
+      } else {
+        lenSel.value = '0';
+      }
+    }
+    if (chip.ramBase) {
+      $('flashRamBase').placeholder = `自动 (${fmtHexAddr(chip.ramBase)})`;
+    }
+    if (chip.ramSize) {
+      $('flashRamSize').placeholder = `自动 (${chip.ramSize} B)`;
+    }
+  }
+
+  function endChipResolve() {
+    state.flash.resolving = 0;
+    const btn = $('btnResolveChipAlgo');
+    btn.disabled = state.flash.busy;
+    btn.textContent = '自动匹配 / 拉取算法';
+  }
+
+  async function selectChipAndResolveAlgo(chipIdOrCustom, allowOnlinePull = true, silentToast = false) {
+    const seq = ++state.flash.chipResolveSeq;
+    const id = (chipIdOrCustom || '').trim();
+    state.flash.selectedChipId = id;
+    // Drop the previous chip's algorithm right away, so it cannot be used for this one.
+    $('flashAlgoSelect').value = 'auto';
+    if (!id) {
+      endChipResolve();
+      setPill('chipAlgoStrategyPill', '自动探测', '');
+      $('chipAlgoStrategyHint').textContent = '未固定型号，烧录时将自动识别连接的目标芯片并匹配算法。';
+      return;
+    }
+
+    const foundPreset = (state.flash.chips || []).find((c) => c.id.toLowerCase() === id.toLowerCase());
+    if (foundPreset) applyChipDefaultsToForm(foundPreset);
+
+    state.flash.resolving = seq;
+    const btn = $('btnResolveChipAlgo');
+    btn.disabled = true;
+    btn.textContent = '匹配 / 拉取中...';
+    setPill('chipAlgoStrategyPill', '解析中...', 'warn');
+    $('chipAlgoStrategyHint').textContent = `正在为 ${id} 检查本地算法库与内置直驱，若均无将自动从网络拉取 .FLM 到本地...`;
+
+    try {
+      const res = await api('/api/flash/select-chip', {
+        method: 'POST',
+        body: { chipId: id, allowOnlinePull },
+      });
+      if (res.algos) {
+        state.flash.algos = res.algos;
+        renderAlgoDropdowns();
+      }
+      // Drop stale response if user already switched to another chip while this request was in flight!
+      if (seq !== state.flash.chipResolveSeq) return;
+      const rsl = res.resolution;
+      if (rsl) {
+        applyChipDefaultsToForm(rsl.chip);
+        if (rsl.algoId) {
+          $('flashAlgoSelect').value = rsl.algoId;
+        } else {
+          $('flashAlgoSelect').value = 'auto';
+        }
+        if (rsl.strategy === 'local_flm') {
+          setPill('chipAlgoStrategyPill', '本地 .FLM', 'ok');
+        } else if (rsl.strategy === 'builtin_direct') {
+          setPill('chipAlgoStrategyPill', '内置直驱', 'ok');
+        } else if (rsl.strategy === 'pulled_flm') {
+          setPill('chipAlgoStrategyPill', '已在线拉取', 'ok');
+        } else {
+          setPill('chipAlgoStrategyPill', '需手动导入', 'warn');
+        }
+        $('chipAlgoStrategyHint').textContent = rsl.message || '';
+        if (!silentToast) toast(rsl.message, rsl.strategy === 'unavailable' ? 'warn' : 'ok');
+      }
+    } catch (e) {
+      if (seq !== state.flash.chipResolveSeq) return;
+      setPill('chipAlgoStrategyPill', '拉取失败', 'err');
+      $('chipAlgoStrategyHint').textContent = e.message;
+      if (!silentToast) toast(e.message, 'err');
+    } finally {
+      if (seq === state.flash.chipResolveSeq) endChipResolve();
+    }
+  }
+
+  function updateHexToolbarButtons(viewData) {
+    const hasData = !!(viewData && !viewData.empty);
+    $('btnExportHex').disabled = !hasData;
+    $('btnExportBin').disabled = !hasData;
+    $('btnHexCopyPage').disabled = !hasData;
+    $('btnUseReadAsLoaded').disabled = !(viewData && viewData.hasRead);
+
+    const page = (viewData && viewData.page) || 0;
+    const totalPages = (viewData && viewData.totalPages) || 0;
+    $('btnHexPrev').disabled = !hasData || page <= 1;
+    $('btnHexNext').disabled = !hasData || page >= totalPages;
+    $('hexViewPageInfo').textContent = hasData ? `第 ${page} / ${totalPages} 页` : '0 / 0 页';
+
+    // Update source button badges
+    document.querySelectorAll('#hexViewSourceSeg .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.src === state.flash.hexView.source);
+    });
+    document.querySelectorAll('#hexViewModeSeg .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.mode === state.flash.hexView.mode);
+    });
+  }
+
+  function renderHexViewport(viewData) {
+    state.flash.hexView.lastData = viewData;
+    if (viewData && viewData.mode) {
+      state.flash.hexView.mode = viewData.mode === 'ihex' ? 'ihex' : 'dump';
+    }
+    updateHexToolbarButtons(viewData);
+    const vp = $('hexViewport');
+    const diffBadge = $('hexDiffBadge');
+    diffBadge.classList.add('hidden');
+
+    if (!viewData || viewData.empty) {
+      const hint = state.flash.hexView.source === 'read'
+        ? '尚未读取目标芯片 Flash。点击上方「读取芯片 Flash」即可通过 USB 或远程读出并展示 HEX 数据。'
+        : '尚未加载本地 HEX/BIN 固件。点击左侧选择或拖拽 .hex 文件即可实时预览。';
+      vp.innerHTML = `<div class="hex-empty">${hint}</div>`;
+      $('hexViewMetaBadge').textContent = hint;
+      $('hexViewSegSelect').innerHTML = '<option value="0">无数据段</option>';
+      return;
+    }
+
+    state.flash.hexView.segIndex = viewData.segIndex || 0;
+    state.flash.hexView.offset = viewData.offset || 0;
+
+    const srcLabel = viewData.source === 'read' ? '芯片读出' : '本地加载';
+    $('hexViewMetaBadge').textContent =
+      `[${srcLabel}] ${viewData.fileName} · ${(viewData.totalBytes / 1024).toFixed(2)} KB (${viewData.totalBytes} B) · 范围 ${fmtHexAddr(viewData.lowestAddress)}–${fmtHexAddr(viewData.highestAddress)} · CRC32=${viewData.crc32}`;
+
+    const segSel = $('hexViewSegSelect');
+    segSel.innerHTML = '';
+    (viewData.segments || []).forEach((s) => {
+      const opt = document.createElement('option');
+      opt.value = String(s.index);
+      opt.textContent = `段 ${s.index}: ${fmtHexAddr(s.address)} (${s.size >= 1024 ? (s.size / 1024).toFixed(1) + ' KB' : s.size + ' B'})`;
+      if (s.index === viewData.segIndex) opt.selected = true;
+      segSel.appendChild(opt);
+    });
+
+    if (viewData.mode === 'ihex') {
+      const frag = document.createDocumentFragment();
+      const lines = viewData.ihexLines || [];
+      lines.forEach((line) => {
+        const div = document.createElement('div');
+        div.className = 'ihex-line';
+        if (line.startsWith(':') && line.length >= 11) {
+          const sColon = document.createElement('span'); sColon.className = 'ih-colon'; sColon.textContent = ':';
+          const sLen = document.createElement('span'); sLen.className = 'ih-len'; sLen.textContent = line.slice(1, 3);
+          const sAddr = document.createElement('span'); sAddr.className = 'ih-addr'; sAddr.textContent = line.slice(3, 7);
+          const sType = document.createElement('span'); sType.className = 'ih-type'; sType.textContent = line.slice(7, 9);
+          const sData = document.createElement('span'); sData.className = 'ih-data'; sData.textContent = line.slice(9, line.length - 2);
+          const sChk = document.createElement('span'); sChk.className = 'ih-chk'; sChk.textContent = line.slice(line.length - 2);
+          div.append(sColon, sLen, sAddr, sType, sData, sChk);
+        } else {
+          div.textContent = line;
+        }
+        frag.appendChild(div);
+      });
+      vp.innerHTML = '';
+      vp.appendChild(frag);
+      vp.scrollTop = 0;
+      return;
+    }
+
+    if (viewData.pageDiffBytes > 0) {
+      diffBadge.textContent = `本页与另一缓冲差异 ${viewData.pageDiffBytes} B`;
+      diffBadge.classList.remove('hidden');
+    }
+
+    const frag = document.createDocumentFragment();
+    const hdr = document.createElement('div');
+    hdr.className = 'hex-header-row';
+    hdr.textContent = 'Address     00 01 02 03   04 05 06 07   08 09 0A 0B   0C 0D 0E 0F   | ASCII';
+    frag.appendChild(hdr);
+
+    let scrollTargetRow = null;
+    (viewData.rows || []).forEach((r) => {
+      const row = document.createElement('div');
+      row.className = `hex-row${r.allFF ? ' all-ff' : ''}`;
+
+      const addrSpan = document.createElement('span');
+      addrSpan.className = 'hex-addr';
+      addrSpan.textContent = `${fmtHexAddr(r.address)}:`;
+      row.appendChild(addrSpan);
+
+      const bytesWrap = document.createElement('span');
+      bytesWrap.className = 'hex-bytes';
+      const hexStr = r.bytesHex || '';
+      const count = Math.floor(hexStr.length / 2);
+      const diffMask = r.diffMask || 0;
+      for (let i = 0; i < 16; i++) {
+        const bEl = document.createElement('span');
+        let cls = 'hex-byte';
+        if (i === 3 || i === 7 || i === 11) cls += ' gap';
+        if (i < count) {
+          const byteHex = hexStr.slice(i * 2, i * 2 + 2);
+          bEl.textContent = byteHex;
+          if (byteHex === 'FF') cls += ' ff';
+          if ((diffMask & (1 << i)) !== 0) cls += ' diff';
+          if (r.highlightAt === i) {
+            cls += ' hl';
+            scrollTargetRow = row;
+          }
+        } else {
+          bEl.textContent = '  ';
+        }
+        bEl.className = cls;
+        bytesWrap.appendChild(bEl);
+      }
+      row.appendChild(bytesWrap);
+
+      const asciiSpan = document.createElement('span');
+      asciiSpan.className = 'hex-ascii';
+      asciiSpan.textContent = r.ascii || '';
+      row.appendChild(asciiSpan);
+
+      frag.appendChild(row);
+    });
+
+    vp.innerHTML = '';
+    vp.appendChild(frag);
+    if (scrollTargetRow) {
+      scrollTargetRow.scrollIntoView({ block: 'center' });
+    } else {
+      vp.scrollTop = 0;
+    }
+  }
+
+  async function fetchHexView(extraParams = {}) {
+    const hv = state.flash.hexView;
+    const params = new URLSearchParams({
+      source: hv.source,
+      mode: hv.mode,
+      seg: String(hv.segIndex),
+      offset: String(hv.offset),
+      limit: String(hv.limit),
+    });
+    Object.entries(extraParams).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') params.set(k, String(v));
+    });
+    try {
+      const res = await api(`/api/flash/hex-view?${params.toString()}`);
+      renderHexViewport(res);
+      if (res.notice) toast(res.notice, 'info');
+    } catch (e) {
+      toast(e.message, 'err');
+    }
+  }
+
+  async function readChipFlash() {
+    setFlashBusy(true);
+    renderFlashProgress({ stage: 'connect', percent: 2, message: '准备读取目标芯片 Flash...' });
+    try {
+      const payload = Object.assign(buildFlashChannelPayload(), {
+        chipId: state.flash.selectedChipId || $('flashChipSelect').value || '',
+        startAddr: $('readFlashAddr').value.trim() || '0x08000000',
+        lengthBytes: parseInt($('readFlashLen').value, 10) || 0,
+        mode: state.flash.hexView.mode || 'dump',
+      });
+      const res = await api('/api/flash/read-chip', { method: 'POST', body: payload });
+      state.flash.readImage = res.image;
+      if (res.chip) renderChipAndProtection(res.chip, state.flash.protection);
+      state.flash.hexView.source = 'read';
+      state.flash.hexView.segIndex = 0;
+      state.flash.hexView.offset = 0;
+      if (res.hexView) {
+        renderHexViewport(res.hexView);
+      } else {
+        await fetchHexView();
+      }
+      toast(`已读取芯片 Flash ${(res.image.totalBytes / 1024).toFixed(1)} KB (CRC32=${res.crc32})`, 'ok');
+    } catch (e) {
+      renderFlashProgress({ stage: 'error', percent: 0, message: '读取失败：' + e.message });
+      toast(e.message, 'err');
+    } finally {
+      setFlashBusy(false);
+    }
+  }
+
+  async function exportHexBuffer(format) {
+    const src = state.flash.hexView.source || 'loaded';
+    try {
+      const resp = await fetch(`/api/flash/export?source=${encodeURIComponent(src)}&format=${encodeURIComponent(format)}`, {
+        headers: { 'X-Session-Token': SESSION_TOKEN },
+      });
+      if (!resp.ok) {
+        const d = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
+        throw new Error(d.error || `导出失败 (${resp.status})`);
+      }
+      const blob = await resp.blob();
+      let filename = `firmware.${format}`;
+      const cd = resp.headers.get('Content-Disposition') || '';
+      const mStar = cd.match(/filename\*\s*=\s*UTF-8''([^;\r\n]+)/i);
+      const mPlain = cd.match(/filename="([^"]+)"/i);
+      if (mStar && mStar[1]) {
+        try {
+          filename = decodeURIComponent(mStar[1].trim());
+        } catch (_) {
+          filename = mStar[1].trim();
+        }
+      } else if (mPlain && mPlain[1]) {
+        filename = mPlain[1];
+      }
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast(`已导出 ${filename}`, 'ok');
+    } catch (e) {
+      toast(e.message, 'err');
+    }
+  }
+
+  function renderFlashProgress(ev) {
+    const fill = $('flashProgressFill');
+    const pct = Math.max(0, Math.min(100, ev.percent || 0));
+    fill.classList.toggle('error', ev.stage === 'error');
+    fill.style.width = `${ev.stage === 'error' ? 100 : pct}%`;
+    $('flashProgressPct').textContent = `${pct}%`;
+    $('flashProgressStage').textContent = ev.message || ev.stage || '';
+  }
+
+  function buildFlashChannelPayload() {
+    return {
+      channel: state.flash.channel || 'auto',
+      usbSelector: $('flashUsbSelect').value || 'auto',
+      swdClockHz: parseInt($('flashSwdClock').value, 10) || 2000000,
+      profileId: state.profileState.activeId || 'default',
+      remoteConfig: readFormConfig(),
+    };
+  }
+
+  function setFlashChannel(ch) {
+    state.flash.channel = ['auto', 'usb', 'remote'].includes(ch) ? ch : 'auto';
+    document.querySelectorAll('#flashChannelSegment .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.ch === state.flash.channel);
+    });
+    $('flashUsbProbeField').classList.toggle('hidden', state.flash.channel === 'remote');
+  }
+
+  function renderUsbProbes(probes) {
+    state.flash.usbProbes = probes || [];
+    const sel = $('flashUsbSelect');
+    const prev = sel.value;
+    sel.innerHTML = '';
+
+    const autoOpt = document.createElement('option');
+    autoOpt.value = 'auto';
+    autoOpt.textContent = state.flash.usbProbes.length
+      ? `自动选择 (${state.flash.usbProbes[0].label})`
+      : '未检测到本地 USB 探针（可切远程网络直连或启动虚拟 USB）';
+    sel.appendChild(autoOpt);
+
+    state.flash.usbProbes.forEach((p) => {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = `${p.label} · ${p.packetSize}B×${p.packetCount}`;
+      if (p.id === prev) opt.selected = true;
+      sel.appendChild(opt);
+    });
+  }
+
+  async function refreshUsbProbes(silent = false) {
+    try {
+      const res = await api('/api/flash/usb-probes');
+      renderUsbProbes(res.probes || []);
+      if (!silent) toast(`已刷新，检测到 ${(res.probes || []).length} 个本地 USB 探针`, 'ok');
+    } catch (e) {
+      if (!silent) toast(e.message, 'err');
+    }
+  }
+
+  function renderChipAndProtection(chip, prot) {
+    if (chip) {
+      state.flash.chip = chip;
+      $('flashMetricChip').textContent = chip.name || 'Unknown MCU';
+      $('flashMetricChipSub').textContent = `${chip.coreName || 'ARM'} · DPIDR=${fmtHexAddr(chip.dpidr)}${chip.flashSizeKB ? ' · ' + chip.flashSizeKB + 'KB' : ''}`;
+      if (!$('flashRamBase').value && chip.ramBase) {
+        $('flashRamBase').placeholder = `自动 (${fmtHexAddr(chip.ramBase)})`;
+      }
+      if (!$('flashRamSize').value && chip.ramSize) {
+        $('flashRamSize').placeholder = `自动 (${chip.ramSize} B)`;
+      }
+    }
+    if (prot) {
+      state.flash.protection = prot;
+      if (!prot.supported) {
+        const readFailed = (prot.rdpText || '').startsWith('读取失败');
+        setPill('flashMetricRdpPill', readFailed ? '读取失败' : '需OPT算法', readFailed ? 'err' : 'warn');
+        setPill('flashMetricWrpPill', readFailed ? '读取失败' : '需OPT算法', readFailed ? 'err' : 'warn');
+        $('flashMetricRdp').textContent = readFailed ? '未知（读取失败）' : '未知（需专用 OPT 算法）';
+        $('flashMetricWrp').textContent = readFailed ? '未知（读取失败）' : '未知（需专用 OPT 算法）';
+      } else {
+        setPill('flashMetricRdpPill', prot.rdpActive ? `Level ${prot.rdpLevel} 已保护` : 'Level 0 未保护', prot.rdpActive ? 'warn' : 'ok');
+        setPill('flashMetricWrpPill', prot.wrpActive ? '已开启写保护' : '未保护', prot.wrpActive ? 'warn' : 'ok');
+        $('flashMetricRdp').textContent = prot.rdpActive ? `已锁定 (Level ${prot.rdpLevel})` : '未保护 (Level 0)';
+        $('flashMetricWrp').textContent = prot.wrpActive ? '存在扇区写保护' : '全部扇区可写';
+      }
+
+      const regPairs = prot.registers ? Object.entries(prot.registers).map(([k, v]) => `${k}=${v}`).join('  ') : '';
+      $('flashMetricRdpReg').textContent = regPairs || prot.controller || '—';
+      $('flashMetricWrpSub').textContent = prot.wrpText || '—';
+
+      let banner = `【${prot.controller || '目标选项字节'}】\n读保护：${prot.rdpText}\n写保护：${prot.wrpText}`;
+      if (prot.mismatch) banner += `\n警告：读回结果与请求不一致：${prot.mismatch}`;
+      if (prot.notice) banner += `\n提示：${prot.notice}`;
+      $('protLiveBanner').textContent = banner;
+      $('protLiveBanner').style.whiteSpace = 'pre-line';
+    }
+  }
+
+  // Returns why a protection write cannot be reported as successful, or '' when it can.
+  function protectionWriteWarning(prot) {
+    if (!prot) return '';
+    if (!prot.supported && (prot.rdpText || '').startsWith('读取失败')) {
+      return '选项字节已写入，但无法读回确认。请给目标板断电重新上电后读取保护状态。';
+    }
+    return prot.mismatch ? `读回结果与请求不一致：${prot.mismatch}` : '';
+  }
+
+  function renderAlgoDropdowns() {
+    const algos = state.flash.algos || [];
+    const flashAlgos = algos.filter((a) => !a.isOptionByte);
+    const optAlgos = algos.filter((a) => a.isOptionByte);
+
+    $('algoCachedCount').textContent = String(algos.length);
+    $('flashMetricAlgoSub').textContent = `本地已缓存 ${algos.length} 个 .FLM 算法`;
+    if (state.flash.algoDir) {
+      $('algoDirHint').textContent = `本地算法缓存目录：${state.flash.algoDir}`;
+    }
+
+    const sel = $('flashAlgoSelect');
+    const prev = sel.value;
+    sel.innerHTML = '';
+    const autoOpt = document.createElement('option');
+    autoOpt.value = 'auto';
+    autoOpt.textContent = '自动匹配已缓存 .FLM（未匹配时对 STM32F0/F1/G0 使用内置直写驱动）';
+    sel.appendChild(autoOpt);
+
+    flashAlgos.forEach((a) => {
+      const opt = document.createElement('option');
+      opt.value = a.id;
+      const kb = Math.max(1, Math.round((a.flashSize || 0) / 1024));
+      opt.textContent = `${a.fileName} — ${a.deviceName} [${fmtHexAddr(a.flashBase)}, ${kb} KB]`;
+      if (a.id === prev) opt.selected = true;
+      sel.appendChild(opt);
+    });
+
+    const builtinOpt = document.createElement('option');
+    builtinOpt.value = 'builtin';
+    builtinOpt.textContent = '强制使用内置寄存器直写驱动（仅 STM32F0/F1/GD32F1/STM32G0）';
+    if (prev === 'builtin') builtinOpt.selected = true;
+    sel.appendChild(builtinOpt);
+
+    const optSel = $('protOptAlgoSelect');
+    const prevOpt = optSel.value;
+    optSel.innerHTML = '';
+    const noneOpt = document.createElement('option');
+    noneOpt.value = '';
+    noneOpt.textContent = optAlgos.length ? '不使用（默认采用内置寄存器级选项字节驱动）' : '暂无已缓存的 *_OPT.FLM 选项字节算法';
+    optSel.appendChild(noneOpt);
+    optAlgos.forEach((a) => {
+      const o = document.createElement('option');
+      o.value = a.id;
+      o.textContent = `${a.fileName} — ${a.deviceName} (${fmtHexAddr(a.flashBase)})`;
+      if (a.id === prevOpt) o.selected = true;
+      optSel.appendChild(o);
+    });
+
+    renderCachedAlgoList();
+  }
+
+  function renderCachedAlgoList() {
+    const box = $('algoCachedList');
+    const algos = state.flash.algos || [];
+    box.innerHTML = '';
+    if (!algos.length) {
+      box.textContent = '本地尚无缓存的 .FLM 算法。可在左侧检索芯片系列点击「拉取到本地」，或点上方「扫描本机 Keil / Pack」。';
+      return;
+    }
+    algos.forEach((a) => {
+      const row = document.createElement('div');
+      row.className = 'algo-row';
+
+      const meta = document.createElement('div');
+      meta.className = 'algo-meta';
+      const title = document.createElement('div');
+      title.className = 'algo-title';
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'mono';
+      nameSpan.textContent = a.fileName;
+      const badge = document.createElement('span');
+      badge.className = `pill ${a.isOptionByte ? 'warn' : 'ok'}`;
+      badge.textContent = a.isOptionByte ? '选项字节 OPT' : '主存 Flash';
+      title.appendChild(nameSpan);
+      title.appendChild(badge);
+
+      const desc = document.createElement('div');
+      desc.className = 'algo-desc mono';
+      const sizeText = a.flashSize >= 1024 ? `${Math.round(a.flashSize / 1024)}KB` : `${a.flashSize}B`;
+      desc.textContent = `${a.deviceName} · 基址 ${fmtHexAddr(a.flashBase)} (${sizeText}) · 页 ${a.pageSize}B`;
+      meta.appendChild(title);
+      meta.appendChild(desc);
+
+      const acts = document.createElement('div');
+      acts.className = 'algo-actions';
+
+      const btnUse = document.createElement('button');
+      btnUse.type = 'button';
+      btnUse.className = 'btn ghost xs';
+      btnUse.textContent = '选用';
+      btnUse.addEventListener('click', () => {
+        if (a.isOptionByte) {
+          $('protOptAlgoSelect').value = a.id;
+          toast(`已选用选项字节算法：${a.fileName}`, 'ok');
+        } else {
+          $('flashAlgoSelect').value = a.id;
+          toast(`已选用烧录算法：${a.fileName}`, 'ok');
+        }
+      });
+      acts.appendChild(btnUse);
+
+      const btnSyncU = document.createElement('button');
+      btnSyncU.type = 'button';
+      btnSyncU.className = 'btn ghost xs';
+      btnSyncU.title = '拷贝该 .FLM 到已插入的探针 U 盘 /algo/ 目录供离线拖拽烧录';
+      btnSyncU.textContent = '拷入U盘';
+      btnSyncU.addEventListener('click', async () => {
+        let drive = $('probeDriveSelect').value;
+        if (!drive) {
+          const dr = await api('/api/probe/drives').catch(() => ({ drives: [] }));
+          populateDrives(dr.drives || []);
+          drive = $('probeDriveSelect').value;
+        }
+        if (!drive) { toast('请先插入探针物理 USB U 盘', 'warn'); return; }
+        try {
+          const r = await api('/api/algos/sync-to-drive', { method: 'POST', body: { id: a.id, drive } });
+          toast(`已同步到 ${r.path}`, 'ok');
+        } catch (e) { toast(e.message, 'err'); }
+      });
+      acts.appendChild(btnSyncU);
+
+      const btnDel = document.createElement('button');
+      btnDel.type = 'button';
+      btnDel.className = 'btn ghost xs danger-text';
+      btnDel.textContent = '删除';
+      btnDel.addEventListener('click', async () => {
+        try {
+          const r = await api('/api/algos/delete', { method: 'POST', body: { id: a.id } });
+          state.flash.algos = r.algos || [];
+          renderAlgoDropdowns();
+          toast(`已移除算法 ${a.fileName}`, 'ok');
+        } catch (e) { toast(e.message, 'err'); }
+      });
+      acts.appendChild(btnDel);
+
+      row.appendChild(meta);
+      row.appendChild(acts);
+      box.appendChild(row);
+    });
+  }
+
+  function renderPackCatalog(catalog) {
+    state.flash.catalog = catalog || [];
+    const box = $('algoCatalogList');
+    box.innerHTML = '';
+    if (!state.flash.catalog.length) {
+      box.textContent = '未找到匹配的芯片支持包。可点击右上角「同步 Keil 官方全量索引 (1000+)」或直接粘贴 .pack/.FLM 下载链接后点「检索 / 直接拉取」。';
+      return;
+    }
+    state.flash.catalog.forEach((p) => {
+      const row = document.createElement('div');
+      row.className = 'algo-row';
+
+      const meta = document.createElement('div');
+      meta.className = 'algo-meta';
+      const title = document.createElement('div');
+      title.className = 'algo-title';
+      const sName = document.createElement('span');
+      sName.textContent = `${p.series || p.name} (${p.vendor})`;
+      const ver = document.createElement('span');
+      ver.className = 'tag-mono';
+      ver.textContent = p.version ? `v${p.version}` : p.id;
+      title.appendChild(sName);
+      title.appendChild(ver);
+
+      const desc = document.createElement('div');
+      desc.className = 'algo-desc';
+      desc.textContent = p.description || p.packUrl;
+      meta.appendChild(title);
+      meta.appendChild(desc);
+
+      const acts = document.createElement('div');
+      acts.className = 'algo-actions';
+      const btnPull = document.createElement('button');
+      btnPull.type = 'button';
+      btnPull.className = 'btn primary xs';
+      btnPull.textContent = '拉取到本地';
+      btnPull.addEventListener('click', async () => {
+        btnPull.disabled = true;
+        const origText = btnPull.textContent;
+        btnPull.textContent = '拉取中...';
+        state.flash.pullingAlgo = true;
+        $('algoDirHint').textContent = `正在从 ${p.id} 拉取片内 .FLM 烧录算法...`;
+        try {
+          const filter = $('algoFilterInput').value.trim();
+          const res = await api('/api/algos/pull', {
+            method: 'POST',
+            body: { packIdOrUrl: p.packUrl || p.id, filter },
+          });
+          state.flash.algos = res.algos || [];
+          renderAlgoDropdowns();
+          if (state.flash.selectedChipId) {
+            // Re-match locally for the currently selected chip without overriding with an unrelated algo.
+            await selectChipAndResolveAlgo(state.flash.selectedChipId, false, true);
+          } else if (res.pulled && res.pulled.length && $('flashAlgoSelect').value === 'auto') {
+            const firstMain = res.pulled.find((x) => !x.isOptionByte);
+            if (firstMain) $('flashAlgoSelect').value = firstMain.id;
+          }
+          toast(`已拉取 ${(res.pulled || []).length} 个 ${p.series || p.name} 烧录算法到本地！`, 'ok');
+        } catch (e) {
+          toast(e.message, 'err');
+        } finally {
+          state.flash.pullingAlgo = false;
+          if (state.flash.algoDir) $('algoDirHint').textContent = `本地算法缓存目录：${state.flash.algoDir}`;
+          btnPull.disabled = false;
+          btnPull.textContent = origText;
+        }
+      });
+      acts.appendChild(btnPull);
+
+      row.appendChild(meta);
+      row.appendChild(acts);
+      box.appendChild(row);
+    });
+  }
+
+  async function handleHexFileSelected(file) {
+    if (!file) return;
+    if (state.flash.busy) {
+      toast('当前正在执行烧录任务，请等待完成或取消后再更换固件文件', 'warn');
+      return;
+    }
+    const isBin = file.name.toLowerCase().endsWith('.bin');
+    $('binAddrField').classList.toggle('hidden', !isBin);
+    try {
+      const buf = await file.arrayBuffer();
+      const b64 = arrayBufferToBase64(buf);
+      const res = await api('/api/flash/parse-hex', {
+        method: 'POST',
+        body: {
+          fileName: file.name,
+          dataBase64: b64,
+          binBaseAddr: $('flashBinAddr').value.trim() || '0x08000000',
+          mode: state.flash.hexView.mode || 'dump',
+        },
+      });
+      const img = res.image;
+      state.flash.loadedImage = img;
+      renderLoadedFirmwareCard(img, res.crc32, res.segmentCount, false);
+      state.flash.hexView.source = 'loaded';
+      state.flash.hexView.segIndex = 0;
+      state.flash.hexView.offset = 0;
+      if (res.hexView) {
+        renderHexViewport(res.hexView);
+      } else {
+        fetchHexView();
+      }
+      toast(`固件解析成功：${img.totalBytes} 字节 (${res.segmentCount} 段)`, 'ok');
+    } catch (e) {
+      if (!state.flash.loadedImage) {
+        $('hexDropZone').classList.remove('loaded');
+      }
+      toast(e.message, 'err');
+    }
+  }
+
+  async function probeTargetMCU() {
+    setFlashBusy(true);
+    state.flash.protection = null;
+    try {
+      const res = await api('/api/flash/probe-target', {
+        method: 'POST',
+        body: buildFlashChannelPayload(),
+      });
+      renderChipAndProtection(res.chip, res.protection);
+      // The probe result supersedes any chip selection still being resolved.
+      state.flash.chipResolveSeq++;
+      endChipResolve();
+      if (res.matchedChip) {
+        state.flash.selectedChipId = res.matchedChip.id;
+        renderChipSelector($('flashChipFilter').value);
+        $('flashChipSelect').value = res.matchedChip.id;
+        applyChipDefaultsToForm(res.matchedChip);
+      } else {
+        // Different or unlisted chip connected: clear stale chip selection & stale algorithm!
+        state.flash.selectedChipId = '';
+        renderChipSelector($('flashChipFilter').value);
+        $('flashChipSelect').value = '';
+        $('flashAlgoSelect').value = 'auto';
+        setPill('chipAlgoStrategyPill', '自动探测', '');
+        $('chipAlgoStrategyHint').textContent = '已探测到新芯片，请在下拉框确认型号或选择对应 .FLM 算法。';
+      }
+      if (res.resolution) {
+        if (res.resolution.strategy === 'unavailable' && res.matchedChip) {
+          // Keep busy lock active while auto-pulling so concurrent flash cannot start mid-pull!
+          await selectChipAndResolveAlgo(res.matchedChip.id, true, false);
+          return;
+        }
+        $('flashAlgoSelect').value = res.resolution.algoId || 'auto';
+        setPill('chipAlgoStrategyPill', res.resolution.strategy === 'local_flm' ? '本地 .FLM' : '内置直驱', 'ok');
+        $('chipAlgoStrategyHint').textContent = res.resolution.message || '';
+        toast(`已识别 ${res.chip.name}：${res.resolution.message}`, 'ok');
+      } else if (res.recommendedAlgo) {
+        $('flashAlgoSelect').value = res.recommendedAlgo.id;
+        setPill('chipAlgoStrategyPill', '本地 .FLM', 'ok');
+        $('chipAlgoStrategyHint').textContent = `已自动匹配本地算法：${res.recommendedAlgo.fileName}`;
+        toast(`已识别 ${res.chip.name}，自动匹配算法 ${res.recommendedAlgo.fileName}`, 'ok');
+      } else {
+        $('flashAlgoSelect').value = 'auto';
+        toast(`已识别目标芯片：${res.chip.name}`, 'ok');
+      }
+    } catch (e) {
+      toast(e.message, 'err');
+    } finally {
+      setFlashBusy(false);
+    }
+  }
+
+  async function applyProtectionAction(overrideRdp, overrideWrp) {
+    const isQuickUnlock = Boolean(overrideRdp || overrideWrp);
+    const rdp = overrideRdp || $('protRdpSelect').value;
+    const wrp = overrideWrp || $('protWrpSelect').value;
+    // Quick unlock MUST ignore any stale custom Option-Byte FLM / hex inputs!
+    const optAlgo = isQuickUnlock ? '' : $('protOptAlgoSelect').value;
+    const optHex = isQuickUnlock ? '' : $('protOptHexInput').value.trim();
+
+    if (!isQuickUnlock) {
+      if (optHex && !optAlgo) {
+        toast('已填写自定义选项字节十六进制数据，但尚未选择对应的 *_OPT.FLM 算法（请先选择算法或清空自定义十六进制输入框）', 'err');
+        return;
+      }
+      if (optAlgo && !optHex) {
+        toast('已选择自定义选项字节算法，但尚未填写十六进制选项字节数据', 'err');
+        return;
+      }
+      if (optAlgo && optHex) {
+        const cleanHex = optHex.replace(/0x|[\s,\r\n]/gi, '');
+        if (!cleanHex || cleanHex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(cleanHex)) {
+          toast('自定义选项字节十六进制格式无效（示例: A5 5A FF 00）', 'err');
+          return;
+        }
+        const b0 = parseInt(cleanHex.slice(0, 2), 16);
+        const b1 = cleanHex.length >= 4 ? parseInt(cleanHex.slice(2, 4), 16) : -1;
+        if (b0 === 0xCC || b1 === 0xCC) {
+          toast('安全拦截：检测到选项字节在 RDP 位置包含 0xCC（Level 2 永久锁死值），已禁止写入！', 'err');
+          return;
+        }
+        if (!window.confirm(`即将通过自定义 *_OPT.FLM 直接向芯片写入原始选项字节（${optHex}）。\n错误的选项字节可能导致芯片无法启动或锁定，请核对数据手册后确认继续！`)) {
+          return;
+        }
+      }
+    }
+
+    if (!optHex && rdp === 'keep' && wrp === 'keep') {
+      toast('请先选择需要修改的读保护或写保护选项', 'warn');
+      return;
+    }
+    if (!optHex && rdp === 'level0') {
+      // Always confirm: a cached "unlocked" state may belong to a board that has since been swapped.
+      const prot = state.flash.protection;
+      const msg = (prot && prot.supported && prot.rdpActive)
+        ? '当前芯片处于读保护状态，解除读保护 (回退 Level 0) 会触发芯片硬件全片擦除！确认继续吗？'
+        : '即将执行解除读保护 (Level 0) 操作。若目标芯片当前处于 RDP Level 1 锁定状态（或刚刚更换过板子/尚未读取状态），芯片硬件将自动整片擦除 Flash！确认继续吗？';
+      if (!window.confirm(msg)) {
+        return;
+      }
+    }
+    if (!optHex && rdp === 'level1') {
+      if (!window.confirm('开启读保护 (Level 1) 后，外部调试器将无法读取芯片 Flash（后续解锁时芯片会自动清空 Flash）。确认开启读保护吗？')) {
+        return;
+      }
+    }
+
+    // Disable Cancel button during Option-Byte erase/program so target is never left half-erased!
+    setFlashBusy(true, false);
+    try {
+      const payload = Object.assign(buildFlashChannelPayload(), {
+        chipId: state.flash.selectedChipId || $('flashChipSelect').value || '',
+        rdp,
+        wrp,
+        startSector: parseInt($('protStartSector').value, 10) || 0,
+        endSector: parseInt($('protEndSector').value, 10) || 0,
+        protectMask: $('protMaskInput').value.trim(),
+        optionAlgo: optAlgo,
+        optionHex: optHex,
+      });
+      const res = await api('/api/flash/protection/apply', { method: 'POST', body: payload });
+      renderChipAndProtection(res.chip, res.protection);
+      const warning = protectionWriteWarning(res.protection);
+      if (warning) toast(warning, 'warn');
+      else toast('目标芯片读 / 写保护选项字节更新成功！', 'ok');
+    } catch (e) {
+      toast(e.message, 'err');
+    } finally {
+      setFlashBusy(false);
+    }
+  }
+
+  async function startHexFlash() {
+    if (!state.flash.loadedImage) {
+      toast('请先点击或拖拽选择需要烧录的 .hex（或 .bin）固件文件', 'warn');
+      return;
+    }
+    if (state.flash.resolving) {
+      toast('正在为所选型号匹配烧录算法，请等匹配完成后再开始烧录', 'warn');
+      return;
+    }
+    const applyProt = $('flashApplyProtAfter').checked;
+    const rdp = $('protRdpSelect').value;
+    const wrp = $('protWrpSelect').value;
+    if (applyProt && rdp === 'level1') {
+      if (!window.confirm('您勾选了烧录完成后开启读保护 (Level 1)，烧录校验后固件将被上锁保护。确认开始吗？')) {
+        return;
+      }
+    }
+
+    setFlashBusy(true, true);
+    renderFlashProgress({ stage: 'connect', percent: 1, message: '正在准备烧录任务...' });
+    try {
+      const payload = Object.assign(buildFlashChannelPayload(), {
+        chipId: state.flash.selectedChipId || $('flashChipSelect').value || '',
+        algoId: $('flashAlgoSelect').value || 'auto',
+        binBaseAddr: $('flashBinAddr').value.trim(),
+        ramBase: $('flashRamBase').value.trim(),
+        ramSize: parseInt($('flashRamSize').value, 10) || 0,
+        eraseMode: $('flashEraseMode').value || 'sector',
+        verify: $('flashVerify').checked,
+        resetAfter: $('flashResetAfter').checked,
+        autoUnlockBefore: $('flashAutoUnlock').checked,
+        applyProtection: applyProt,
+        rdp,
+        wrp,
+        startSector: parseInt($('protStartSector').value, 10) || 0,
+        endSector: parseInt($('protEndSector').value, 10) || 0,
+        protectMask: $('protMaskInput').value.trim(),
+      });
+      const res = await api('/api/flash/start', { method: 'POST', body: payload });
+      const r = res.result;
+      if (r && r.chip) {
+        renderChipAndProtection(r.chip, r.postProtection || state.flash.protection);
+      }
+      toast(`烧录完成！写入 ${r.bytesWritten} 字节 (${r.pagesWritten} 页)，耗时 ${(r.elapsedMs / 1000).toFixed(2)}s`, 'ok');
+      const warning = protectionWriteWarning(r.postProtection);
+      if (warning) toast(warning, 'warn');
+    } catch (e) {
+      renderFlashProgress({ stage: 'error', percent: 0, message: '失败：' + e.message });
+      toast(e.message, 'err');
+    } finally {
+      setFlashBusy(false);
+    }
   }
 
   function bindEvents() {
@@ -1306,6 +2358,15 @@
       setTimeout(() => window.close(), 350);
     });
 
+    window.addEventListener('pagehide', (e) => {
+      if (e.persisted) return;
+      fetch('/api/window-closed', {
+        method: 'POST',
+        headers: { 'X-Session-Token': SESSION_TOKEN },
+        keepalive: true,
+      }).catch(() => {});
+    });
+
     // Probe U-disk wifi.txt
     $('btnRefreshDrives').addEventListener('click', async () => {
       try {
@@ -1435,6 +2496,295 @@
       await navigator.clipboard.writeText(text);
       toast('已复制脱敏日志', 'ok');
     });
+
+    // HEX Flash, Protection & Algorithm Repository events
+    document.querySelectorAll('#flashChannelSegment .seg-btn').forEach((b) => {
+      b.addEventListener('click', () => setFlashChannel(b.dataset.ch));
+    });
+    $('btnRefreshUsbProbes').addEventListener('click', () => refreshUsbProbes(false));
+    $('btnProbeTarget').addEventListener('click', probeTargetMCU);
+    $('btnReadProt').addEventListener('click', probeTargetMCU);
+    $('btnQuickUnlockChip').addEventListener('click', () => applyProtectionAction('level0', 'none'));
+    $('btnApplyProtOnly').addEventListener('click', () => applyProtectionAction(null, null));
+
+    $('protWrpSelect').addEventListener('change', () => {
+      const v = $('protWrpSelect').value;
+      $('protRangeFields').classList.toggle('hidden', v !== 'range');
+      $('protMaskField').classList.toggle('hidden', v !== 'mask');
+    });
+
+    $('hexDropZone').addEventListener('click', () => {
+      if (state.flash.busy) {
+        toast('当前正在执行烧录任务，请等待完成或取消后再更换固件文件', 'warn');
+        return;
+      }
+      $('hexFileInput').value = '';
+      $('hexFileInput').click();
+    });
+    $('hexFileInput').addEventListener('change', (ev) => {
+      const file = ev.target.files && ev.target.files[0];
+      ev.target.value = '';
+      if (file) handleHexFileSelected(file);
+    });
+    $('flashBinAddr').addEventListener('change', () => rebaseLoadedBinIfNeeded(false));
+    $('flashBinAddr').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        rebaseLoadedBinIfNeeded(false);
+      }
+    });
+    $('hexDropZone').addEventListener('dragover', (ev) => {
+      ev.preventDefault();
+      $('hexDropZone').classList.add('dragover');
+    });
+    $('hexDropZone').addEventListener('dragleave', () => $('hexDropZone').classList.remove('dragover'));
+    $('hexDropZone').addEventListener('drop', (ev) => {
+      ev.preventDefault();
+      $('hexDropZone').classList.remove('dragover');
+      if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0]) {
+        handleHexFileSelected(ev.dataTransfer.files[0]);
+      }
+    });
+
+    $('btnJumpPullAlgo').addEventListener('click', () => {
+      $('algoRepoCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      $('algoSearchInput').focus();
+    });
+
+    // Chip selector & 3-tier auto-algorithm resolution
+    $('flashChipFilter').addEventListener('input', () => {
+      renderChipSelector($('flashChipFilter').value);
+    });
+    $('flashChipFilter').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        const typed = $('flashChipFilter').value.trim();
+        if (!typed) return;
+        const opts = Array.from($('flashChipSelect').options).filter((o) => o.value);
+        const low = typed.toLowerCase();
+        const exact = opts.find((o) => o.value.toLowerCase() === low);
+        const filteredMatch = exact || opts.find((o) => o.value.toLowerCase().includes(low) || o.textContent.toLowerCase().includes(low));
+        const target = filteredMatch ? filteredMatch.value : typed;
+        state.flash.selectedChipId = target;
+        renderChipSelector(typed);
+        $('flashChipSelect').value = target;
+        selectChipAndResolveAlgo(target, true, false);
+      }
+    });
+    $('flashChipSelect').addEventListener('change', () => {
+      const val = $('flashChipSelect').value;
+      selectChipAndResolveAlgo(val, true, false);
+    });
+    $('btnResolveChipAlgo').addEventListener('click', () => {
+      const typed = $('flashChipFilter').value.trim();
+      const selVal = $('flashChipSelect').value;
+      const val = selVal || typed;
+      if (!val) { toast('请先选择目标芯片型号或输入型号名', 'warn'); return; }
+      selectChipAndResolveAlgo(val, true, false);
+    });
+
+    // HEX Viewer & Target Flash Readback events
+    document.querySelectorAll('#hexViewSourceSeg .seg-btn').forEach((b) => {
+      b.addEventListener('click', () => {
+        state.flash.hexView.source = b.dataset.src === 'read' ? 'read' : 'loaded';
+        state.flash.hexView.segIndex = 0;
+        state.flash.hexView.offset = 0;
+        fetchHexView();
+      });
+    });
+    document.querySelectorAll('#hexViewModeSeg .seg-btn').forEach((b) => {
+      b.addEventListener('click', () => {
+        state.flash.hexView.mode = b.dataset.mode === 'ihex' ? 'ihex' : 'dump';
+        fetchHexView();
+      });
+    });
+    $('btnReadChipFlash').addEventListener('click', readChipFlash);
+    $('btnExportHex').addEventListener('click', () => exportHexBuffer('hex'));
+    $('btnExportBin').addEventListener('click', () => exportHexBuffer('bin'));
+    $('btnUseReadAsLoaded').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/flash/use-read-as-loaded', {
+          method: 'POST',
+          body: { mode: state.flash.hexView.mode || 'dump' },
+        });
+        const img = res.image;
+        state.flash.loadedImage = img;
+        renderLoadedFirmwareCard(img, res.crc32, res.segmentCount, true);
+        state.flash.hexView.source = 'loaded';
+        if (res.hexView) renderHexViewport(res.hexView);
+        toast('已将芯片读出固件载入待烧录区，可直接烧录到其他目标板', 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    });
+    $('btnHexCopyPage').addEventListener('click', async () => {
+      const d = state.flash.hexView.lastData;
+      if (!d || d.empty) return;
+      let text = '';
+      if (d.mode === 'ihex') {
+        text = (d.ihexLines || []).join('\n');
+      } else {
+        text = (d.rows || []).map((r) => {
+          const pairs = (r.bytesHex || '').match(/.{1,2}/g) || [];
+          return `${fmtHexAddr(r.address)}: ${pairs.join(' ').padEnd(47, ' ')}  | ${r.ascii || ''}`;
+        }).join('\n');
+      }
+      await navigator.clipboard.writeText(text);
+      toast('已复制当前页 HEX 数据', 'ok');
+    });
+    $('hexViewSegSelect').addEventListener('change', () => {
+      state.flash.hexView.segIndex = parseInt($('hexViewSegSelect').value, 10) || 0;
+      state.flash.hexView.offset = 0;
+      fetchHexView();
+    });
+    $('btnHexPrev').addEventListener('click', () => {
+      state.flash.hexView.offset = Math.max(0, state.flash.hexView.offset - state.flash.hexView.limit);
+      fetchHexView();
+    });
+    $('btnHexNext').addEventListener('click', () => {
+      state.flash.hexView.offset += state.flash.hexView.limit;
+      fetchHexView();
+    });
+    $('btnHexJump').addEventListener('click', () => {
+      const addr = $('hexJumpAddr').value.trim();
+      if (!addr) { toast('请输入跳转地址（例如 0x08001000）', 'warn'); return; }
+      fetchHexView({ addr });
+    });
+    $('hexJumpAddr').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); $('btnHexJump').click(); }
+    });
+    $('btnHexFind').addEventListener('click', () => {
+      const q = $('hexFindInput').value.trim();
+      if (!q) { toast('请输入要查找的十六进制字节（如 DE AD BE EF）', 'warn'); return; }
+      const same = q.toLowerCase() === state.flash.hexView.lastFindQuery.toLowerCase();
+      state.flash.hexView.lastFindQuery = q;
+      const d = state.flash.hexView.lastData;
+      const curOff = (same && d && d.highlightOff >= 0) ? d.highlightOff : state.flash.hexView.offset;
+      fetchHexView({ find: q, offset: curOff, after: same ? '1' : '0' });
+    });
+    $('hexFindInput').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); $('btnHexFind').click(); }
+    });
+    $('btnHexSkipFF').addEventListener('click', () => {
+      fetchHexView({ skipFF: '1' });
+    });
+    $('btnStartFlash').addEventListener('click', startHexFlash);
+    $('btnCancelFlash').addEventListener('click', async () => {
+      try {
+        await api('/api/flash/cancel', { method: 'POST' });
+        toast('已发送取消请求', 'warn');
+      } catch (e) { toast(e.message, 'err'); }
+    });
+
+    let algoSearchTimer = null;
+    $('algoSearchInput').addEventListener('input', () => {
+      clearTimeout(algoSearchTimer);
+      const q = $('algoSearchInput').value.trim();
+      if (/^https?:\/\//i.test(q)) return;
+      algoSearchTimer = setTimeout(async () => {
+        try {
+          const r = await api(`/api/algos/list?q=${encodeURIComponent(q)}`);
+          renderPackCatalog(r.catalog || []);
+        } catch (_) {}
+      }, 180);
+    });
+
+    $('algoSearchInput').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        $('btnPullDirectUrl').click();
+      }
+    });
+
+    $('btnPullDirectUrl').addEventListener('click', async () => {
+      const q = $('algoSearchInput').value.trim();
+      const btn = $('btnPullDirectUrl');
+      if (/^https?:\/\//i.test(q)) {
+        btn.disabled = true;
+        btn.textContent = '拉取中...';
+        state.flash.pullingAlgo = true;
+        $('algoDirHint').textContent = `正在从链接按需拉取算法：${q} ...`;
+        try {
+          const res = await api('/api/algos/pull', {
+            method: 'POST',
+            body: { packIdOrUrl: q, filter: $('algoFilterInput').value.trim() },
+          });
+          state.flash.algos = res.algos || [];
+          renderAlgoDropdowns();
+          toast(`已从链接拉取 ${(res.pulled || []).length} 个烧录算法！`, 'ok');
+        } catch (e) { toast(e.message, 'err'); }
+        finally {
+          state.flash.pullingAlgo = false;
+          if (state.flash.algoDir) $('algoDirHint').textContent = `本地算法缓存目录：${state.flash.algoDir}`;
+          btn.disabled = false;
+          btn.textContent = '检索 / 直接拉取';
+        }
+        return;
+      }
+      try {
+        let r = await api(`/api/algos/list?q=${encodeURIComponent(q)}`);
+        let catalog = r.catalog || [];
+        if (q && !catalog.length && !state.flash.pidxSynced) {
+          btn.disabled = true;
+          btn.textContent = '同步索引...';
+          try {
+            await api('/api/algos/refresh-index', { method: 'POST' });
+            state.flash.pidxSynced = true;
+            r = await api(`/api/algos/list?q=${encodeURIComponent(q)}`);
+            catalog = r.catalog || [];
+          } catch (_) {}
+          finally {
+            btn.disabled = false;
+            btn.textContent = '检索 / 直接拉取';
+          }
+        }
+        renderPackCatalog(catalog);
+      } catch (e) { toast(e.message, 'err'); }
+    });
+
+    $('btnScanLocalKeil').addEventListener('click', async () => {
+      try {
+        const r = await api('/api/algos/scan-local', { method: 'POST' });
+        state.flash.algos = r.algos || [];
+        renderAlgoDropdowns();
+        toast(`已从本机 Keil / Arm Packs 导入 ${(r.imported || []).length} 个 .FLM 算法！`, 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    });
+
+    $('btnImportAlgoFile').addEventListener('click', () => $('algoFileInput').click());
+    $('algoFileInput').addEventListener('change', async (ev) => {
+      const file = ev.target.files && ev.target.files[0];
+      ev.target.value = '';
+      if (!file) return;
+      try {
+        toast(`正在上传解析 ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB) ...`, 'info');
+        const fd = new FormData();
+        fd.append('file', file, file.name);
+        const resp = await fetch('/api/algos/import', {
+          method: 'POST',
+          headers: { 'X-Session-Token': SESSION_TOKEN },
+          body: fd,
+        });
+        const r = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
+        if (!resp.ok || r.error) {
+          throw new Error(r.error || `导入失败 (HTTP ${resp.status})`);
+        }
+        state.flash.algos = r.algos || [];
+        renderAlgoDropdowns();
+        toast(`成功导入 ${(r.imported || []).length} 个 .FLM 烧录算法！`, 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    });
+
+    $('btnRefreshPidx').addEventListener('click', async () => {
+      const btn = $('btnRefreshPidx');
+      btn.disabled = true;
+      btn.textContent = '同步中...';
+      try {
+        const r = await api('/api/algos/refresh-index', { method: 'POST' });
+        state.flash.pidxSynced = true;
+        renderPackCatalog(r.catalog || []);
+        toast(`已同步官方 CMSIS-Pack 索引（共 ${r.count} 个芯片包，可输入任意型号搜索）`, 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+      finally { btn.disabled = false; btn.textContent = '同步 Keil 官方全量索引 (1000+)'; }
+    });
   }
 
   async function init() {
@@ -1449,6 +2799,31 @@
       renderPresets();
       renderStatus(data.status);
       renderAllLogs();
+      if (data.flash) {
+        state.flash.algoDir = data.flash.algoDir || '';
+        state.flash.chips = data.flash.chips || [];
+        state.flash.algos = data.flash.algos || [];
+        renderChipSelector('');
+        renderUsbProbes(data.flash.usbProbes || []);
+        renderAlgoDropdowns();
+        renderPackCatalog(data.flash.catalog || []);
+        if (data.flash.loadedImage) {
+          state.flash.loadedImage = data.flash.loadedImage;
+          renderLoadedFirmwareCard(
+            data.flash.loadedImage,
+            data.flash.loadedImage.crc32,
+            data.flash.loadedImage.segmentCount,
+            false
+          );
+        }
+        if (data.flash.readImage) {
+          state.flash.readImage = data.flash.readImage;
+        }
+        if (data.flash.hasLoaded || data.flash.hasRead) {
+          state.flash.hexView.source = data.flash.hasLoaded ? 'loaded' : 'read';
+          fetchHexView();
+        }
+      }
       connectSSE();
       runDiag(true);
     } catch (e) {

@@ -45,6 +45,10 @@ CONFIG_LWIP_TCP_RECVMBOX_SIZE=24
 CONFIG_LWIP_UDP_RECVMBOX_SIZE=24
 CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
 CONFIG_LWIP_TCP_SACK_OUT=y
+# The slow TCP timer runs every two ticks. A lost DAP reply must be
+# retransmitted before the debugger cancels its outstanding USB read.
+CONFIG_LWIP_TCP_TMR_INTERVAL=50
+CONFIG_LWIP_TCP_RTO_TIME=600
 
 # 1 ms task/timer granularity for low-latency DAP relay polling.
 CONFIG_FREERTOS_HZ=1000

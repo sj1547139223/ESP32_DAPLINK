@@ -233,7 +233,8 @@ esp_err_t parse_buffer(const uint8_t *data, size_t size, ParsedFlm &flm, std::st
 
     flm.code_base = code_min_addr;
     flm.code_size = code_max_addr - code_min_addr;
-    flm.code.resize(flm.code_size, 0xFF);
+    // Zero-initialize so ZI/BSS sections (p_memsz > p_filesz) start at 0x00 per ARM RWPI ABI.
+    flm.code.resize(flm.code_size, 0x00);
 
     // Load all PT_LOAD segments into the code blob
     for (uint16_t i = 0; i < ehdr.e_phnum; ++i) {
@@ -250,17 +251,26 @@ esp_err_t parse_buffer(const uint8_t *data, size_t size, ParsedFlm &flm, std::st
         }
     }
 
-    // Find section headers for symbol resolution
+    // Find section headers for symbol resolution and RWPI StaticBase (R9)
     Elf32_Shdr symtab_shdr = {};
     Elf32_Shdr strtab_shdr = {};
     bool found_symtab = false;
+    uint32_t lowest_rw_addr = 0xFFFFFFFFu;
+    bool found_rw = false;
 
     for (uint16_t i = 0; i < ehdr.e_shnum; ++i) {
         Elf32_Shdr shdr;
         if (!read_at(data, size, ehdr.e_shoff + i * ehdr.e_shentsize, &shdr, sizeof(shdr))) {
             continue;
         }
-        if (shdr.sh_type == SHT_SYMTAB) {
+        // SHF_WRITE (0x1) | SHF_ALLOC (0x2), without SHF_EXECINSTR (0x4)
+        if ((shdr.sh_flags & 0x3U) == 0x3U && (shdr.sh_flags & 0x4U) == 0 && shdr.sh_size > 0) {
+            if (shdr.sh_addr >= code_min_addr && shdr.sh_addr < lowest_rw_addr) {
+                lowest_rw_addr = shdr.sh_addr;
+                found_rw = true;
+            }
+        }
+        if (shdr.sh_type == SHT_SYMTAB && !found_symtab) {
             symtab_shdr = shdr;
             // The linked string table
             Elf32_Shdr link_shdr;
@@ -268,9 +278,9 @@ esp_err_t parse_buffer(const uint8_t *data, size_t size, ParsedFlm &flm, std::st
                 strtab_shdr = link_shdr;
             }
             found_symtab = true;
-            break;
         }
     }
+    flm.static_base = found_rw ? (lowest_rw_addr - code_min_addr) : ((flm.code_size + 3U) & ~3U);
 
     // Resolve function entry points
     flm.func = {};
@@ -284,9 +294,29 @@ esp_err_t parse_buffer(const uint8_t *data, size_t size, ParsedFlm &flm, std::st
 
         // Find FlashDevice descriptor
         uint32_t flash_device_addr = 0;
-        if (find_symbol(data, size, symtab_shdr, strtab_shdr, "FlashDevice", flash_device_addr)) {
+        bool has_flash_device = find_symbol(data, size, symtab_shdr, strtab_shdr, "FlashDevice", flash_device_addr);
+        if (has_flash_device && flash_device_addr >= code_min_addr) {
             uint32_t fd_offset = flash_device_addr - code_min_addr;
             parse_flash_device(flm.code.data(), flm.code.size(), fd_offset, flm.device);
+        }
+
+        // Trim trailing read-only DevDscr (FlashDevice) segment so host-only metadata (~4KB) is not uploaded to target SRAM.
+        uint32_t runtime_max = 0;
+        for (uint16_t i = 0; i < ehdr.e_phnum; ++i) {
+            Elf32_Phdr phdr;
+            if (!read_at(data, size, ehdr.e_phoff + i * ehdr.e_phentsize, &phdr, sizeof(phdr))) continue;
+            if (phdr.p_type != PT_LOAD || phdr.p_memsz == 0) continue;
+            const bool exec_or_write = (phdr.p_flags & 0x3U) != 0; // PF_X (1) | PF_W (2)
+            if (!exec_or_write && has_flash_device && phdr.p_vaddr == flash_device_addr) continue;
+            if (phdr.p_vaddr + phdr.p_memsz > runtime_max) runtime_max = phdr.p_vaddr + phdr.p_memsz;
+        }
+        if (runtime_max > code_min_addr && runtime_max < code_max_addr) {
+            const uint32_t trimmed = ((runtime_max - code_min_addr) + 3U) & ~3U;
+            if (trimmed > 0 && trimmed < flm.code_size) {
+                flm.code.resize(trimmed);
+                flm.code_size = trimmed;
+                if (!found_rw) flm.static_base = trimmed;
+            }
         }
     }
 

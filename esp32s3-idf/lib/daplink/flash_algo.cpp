@@ -360,126 +360,6 @@ esp_err_t program_stm32_f1(const target_probe::TargetInfo &target, const std::ve
     return ESP_OK;
 }
 
-// ==========================================================================
-// CW32 Flash Controller (CW32F030/F031/F036/F072/L083)
-// Reference: CW32F030 Reference Manual
-// Flash base: 0x40022000, Keys differ from STM32
-// ==========================================================================
-
-namespace cw32 {
-
-constexpr uint32_t kFlashBase = 0x40022000;
-constexpr uint32_t kFlashCR1  = kFlashBase + 0x00;  // Control Register 1 (unlock key)
-constexpr uint32_t kFlashCR2  = kFlashBase + 0x04;  // Control Register 2 (erase/program)
-constexpr uint32_t kFlashSR   = kFlashBase + 0x0C;  // Status Register
-constexpr uint32_t kFlashAR   = kFlashBase + 0x10;  // Address Register
-
-// CW32 unlock keys (different from STM32!)
-constexpr uint32_t kKey1 = 0xCA000000;
-constexpr uint32_t kKey2 = 0x35000000;
-
-// CR2 bits
-constexpr uint32_t kCR2_PG   = (1 << 0);   // Page programming enable
-constexpr uint32_t kCR2_PER  = (1 << 1);   // Page erase
-constexpr uint32_t kCR2_STRT = (1 << 6);   // Start erase
-constexpr uint32_t kCR2_LOCK = (1 << 7);   // Lock
-
-// SR bits
-constexpr uint32_t kSR_BSY  = (1 << 0);
-constexpr uint32_t kSR_EOP  = (1 << 5);
-
-constexpr uint32_t kPageSize   = 512;  // CW32F030: 512 bytes/page
-constexpr uint32_t kFlashStart = 0x08000000;
-
-esp_err_t wait_not_busy(uint32_t timeout_ms = 2000)
-{
-    uint32_t start = esp_log_timestamp();
-    while (true) {
-        uint32_t sr = 0;
-        ESP_RETURN_ON_ERROR(mem_read32(kFlashSR, sr), kTag, "SR read failed");
-        if (!(sr & kSR_BSY)) return ESP_OK;
-        if (esp_log_timestamp() - start > timeout_ms) {
-            ESP_LOGE(kTag, "CW32 Flash busy timeout SR=0x%08lx", (unsigned long)sr);
-            return ESP_ERR_TIMEOUT;
-        }
-        esp_rom_delay_us(100);
-    }
-}
-
-esp_err_t unlock()
-{
-    // Write keys to CR1 to unlock CR2
-    ESP_RETURN_ON_ERROR(mem_write32(kFlashCR1, kKey1), kTag, "CW32 key1 failed");
-    ESP_RETURN_ON_ERROR(mem_write32(kFlashCR1, kKey2), kTag, "CW32 key2 failed");
-    return ESP_OK;
-}
-
-esp_err_t lock()
-{
-    uint32_t cr2 = 0;
-    mem_read32(kFlashCR2, cr2);
-    return mem_write32(kFlashCR2, cr2 | kCR2_LOCK);
-}
-
-esp_err_t erase_page(uint32_t address)
-{
-    ESP_RETURN_ON_ERROR(wait_not_busy(), kTag, "busy before erase");
-    ESP_RETURN_ON_ERROR(mem_write32(kFlashCR2, kCR2_PER), kTag, "PER set failed");
-    ESP_RETURN_ON_ERROR(mem_write32(kFlashAR, address), kTag, "AR write failed");
-    ESP_RETURN_ON_ERROR(mem_write32(kFlashCR2, kCR2_PER | kCR2_STRT), kTag, "STRT failed");
-    ESP_RETURN_ON_ERROR(wait_not_busy(5000), kTag, "erase timeout");
-    ESP_RETURN_ON_ERROR(mem_write32(kFlashCR2, 0), kTag, "CR2 clear failed");
-    return ESP_OK;
-}
-
-} // namespace cw32
-
-esp_err_t program_cw32(const target_probe::TargetInfo &target, const std::vector<hex_parser::Segment> &segments)
-{
-    ESP_LOGI(kTag, "CW32 flash programming: %u segments", (unsigned)segments.size());
-
-    ESP_RETURN_ON_ERROR(ap_init_word_access(), kTag, "AP init failed");
-    ESP_RETURN_ON_ERROR(halt_core(), kTag, "halt failed");
-    ESP_RETURN_ON_ERROR(cw32::unlock(), kTag, "flash unlock failed");
-
-    // Erase pages
-    for (const auto &seg : segments) {
-        uint32_t page_addr = seg.address & ~(cw32::kPageSize - 1);
-        uint32_t end_addr = seg.address + seg.data.size();
-        for (; page_addr < end_addr; page_addr += cw32::kPageSize) {
-            ESP_LOGI(kTag, "  Erasing page at 0x%08lx", (unsigned long)page_addr);
-            ESP_RETURN_ON_ERROR(cw32::erase_page(page_addr), kTag, "erase failed");
-            vTaskDelay(1);
-        }
-    }
-
-    // Program words (CW32 minimum write unit: 32-bit word, word-aligned)
-    for (const auto &seg : segments) {
-        ESP_RETURN_ON_ERROR(cw32::wait_not_busy(), kTag, "busy before program");
-        ESP_RETURN_ON_ERROR(mem_write32(cw32::kFlashCR2, cw32::kCR2_PG), kTag, "PG set failed");
-
-        for (size_t i = 0; i < seg.data.size(); i += 4) {
-            uint32_t word = 0xFFFFFFFF;
-            for (size_t b = 0; b < 4 && (i + b) < seg.data.size(); ++b)
-                word = (word & ~(0xFFU << (b * 8))) | ((uint32_t)seg.data[i + b] << (b * 8));
-            ESP_RETURN_ON_ERROR(mem_write32(seg.address + i, word), kTag, "write failed");
-            ESP_RETURN_ON_ERROR(cw32::wait_not_busy(), kTag, "program timeout");
-
-            if ((i & 0x3FF) == 0) {
-                vTaskDelay(1);
-            }
-        }
-
-        ESP_RETURN_ON_ERROR(mem_write32(cw32::kFlashCR2, 0), kTag, "PG clear failed");
-    }
-
-    ESP_RETURN_ON_ERROR(cw32::lock(), kTag, "flash lock failed");
-    ESP_RETURN_ON_ERROR(reset_and_run(), kTag, "reset failed");
-
-    ESP_LOGI(kTag, "CW32 programming complete");
-    return ESP_OK;
-}
-
 } // namespace
 
 namespace flash_algo {
@@ -556,9 +436,10 @@ SelectionResult select_algorithm(const hex_parser::ParsedHexImage &image, const 
         return result;
     }
 
-    // CW32: custom flash controller
+    // CW32 series differ too much for one built-in driver, and every M0 without
+    // DBGMCU_IDCODE is classified here, so these require a chip-specific FLM.
     if (target.family == target_probe::Family::kCw32) {
-        result.algorithm_name = "cw32_direct";
+        result.algorithm_name = "none (FLM required)";
         return result;
     }
 
@@ -622,9 +503,9 @@ esp_err_t program_target(const SelectionResult &selection,
         return program_stm32_f1(target, segments);
     }
 
-    // CW32: custom controller
     if (selection.family == target_probe::Family::kCw32) {
-        return program_cw32(target, segments);
+        ESP_LOGW(kTag, "No built-in CW32 driver, use FLM");
+        return ESP_ERR_NOT_SUPPORTED;
     }
 
     // AGM32: F4-compatible (not implemented as direct yet)
@@ -637,6 +518,32 @@ esp_err_t program_target(const SelectionResult &selection,
     return ESP_ERR_NOT_SUPPORTED;
 }
 
+// CMSIS flash algorithm phases, passed as Init/UnInit "fnc".
+constexpr uint32_t kFlmErase = 1;
+constexpr uint32_t kFlmProgram = 2;
+
+static esp_err_t flm_init(const target_exec::RamLayout &layout, const flm_parser::ParsedFlm &flm, uint32_t fnc)
+{
+    if (flm.func.init == 0) return ESP_OK;
+    uint32_t result = 0;
+    ESP_LOGI(kTag, "  Calling Init(0x%08lx, fnc=%lu)", (unsigned long)flm.device.dev_addr, (unsigned long)fnc);
+    ESP_RETURN_ON_ERROR(
+        target_exec::call_function(layout, flm.func.init, flm.device.dev_addr, 8000000, fnc, 0, result, 5000),
+        kTag, "Init failed");
+    if (result != 0) {
+        ESP_LOGE(kTag, "Init returned error: %lu", (unsigned long)result);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static void flm_uninit(const target_exec::RamLayout &layout, const flm_parser::ParsedFlm &flm, uint32_t fnc)
+{
+    if (flm.func.uninit == 0) return;
+    uint32_t result = 0;
+    target_exec::call_function(layout, flm.func.uninit, fnc, 0, 0, 0, result, 5000);
+}
+
 static esp_err_t program_with_parsed_flm(const flm_parser::ParsedFlm &flm,
                                          const std::vector<hex_parser::Segment> &segments,
                                          uint32_t ram_base, uint32_t ram_size)
@@ -645,16 +552,8 @@ static esp_err_t program_with_parsed_flm(const flm_parser::ParsedFlm &flm,
     target_exec::RamLayout layout;
     ESP_RETURN_ON_ERROR(target_exec::setup(flm, ram_base, ram_size, layout), kTag, "setup failed");
 
-    // Call Init(flash_base, 0=erase, SystemCoreClock)
     uint32_t result = 0;
-    ESP_LOGI(kTag, "  Calling Init(0x%08lx)", (unsigned long)flm.device.dev_addr);
-    ESP_RETURN_ON_ERROR(
-        target_exec::call_function(layout, flm.func.init, flm.device.dev_addr, 0, 1, 0, result, 5000),
-        kTag, "Init failed");
-    if (result != 0) {
-        ESP_LOGE(kTag, "Init returned error: %lu", (unsigned long)result);
-        return ESP_FAIL;
-    }
+    ESP_RETURN_ON_ERROR(flm_init(layout, flm, kFlmErase), kTag, "erase init failed");
 
     // Determine sector sizes for erase
     uint32_t default_sector_size = flm.device.sectors.empty() ? flm.device.page_size : flm.device.sectors[0].size;
@@ -694,6 +593,9 @@ static esp_err_t program_with_parsed_flm(const flm_parser::ParsedFlm &flm,
         vTaskDelay(1);  // Yield to let IDLE task feed WDT
     }
 
+    flm_uninit(layout, flm, kFlmErase);
+    ESP_RETURN_ON_ERROR(flm_init(layout, flm, kFlmProgram), kTag, "program init failed");
+
     // Program pages
     uint32_t page_size = flm.device.page_size;
     if (page_size == 0) page_size = 512;
@@ -730,11 +632,7 @@ static esp_err_t program_with_parsed_flm(const flm_parser::ParsedFlm &flm,
         }
     }
 
-    // Call UnInit
-    if (flm.func.uninit != 0) {
-        ESP_LOGI(kTag, "  Calling UnInit");
-        target_exec::call_function(layout, flm.func.uninit, 1, 0, 0, 0, result, 5000);
-    }
+    flm_uninit(layout, flm, kFlmProgram);
 
     // Reset and run
     reset_and_run();

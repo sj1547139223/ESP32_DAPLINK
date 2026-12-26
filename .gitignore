@@ -24,6 +24,7 @@ pc-dap-usb/dap-usb
 pc-dap-usb/dap-usb.exe
 pc-dap-usb/dap-usb-gui
 pc-dap-usb/dap-usb-gui.exe
+*.exe~
 
 # Release binaries (kept on disk, not in git)
 DAPLink-USB-Windows-x64/**/*.exe

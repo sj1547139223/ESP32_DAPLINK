@@ -124,7 +124,7 @@ esp_err_t probe(TargetInfo &info)
                     info.family = Family::kCw32;
                     info.dev_id = 0;
                     info.name = "CW32 (variant auto-detected)";
-                    ESP_LOGW(kTag, "CW32-like M0/M0+ (DBGMCU_IDCODE=0), using CW32 Flash driver");
+                    ESP_LOGW(kTag, "CW32-like M0/M0+ (DBGMCU_IDCODE=0), drag-drop needs an FLM");
                 }
             }
         } else {

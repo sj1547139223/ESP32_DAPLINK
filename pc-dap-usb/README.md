@@ -104,7 +104,33 @@ error=#FF1122
 - `-with-cdc`（默认 `true`）：在同一虚拟 USB 设备中附加 **虚拟 CDC 串口（COM 口）**。
 - `-attach=false`：仅启动本机 `127.0.0.1:3240` USB/IP 服务，手动执行 `usbip attach -r 127.0.0.1 -b 1-1`。
 
-在 Keil µVision 的 **Options for Target → Debug** 选择原生 **CMSIS-DAP Debugger** 即可像插着 USB 线一样下载、断点与单步调试。
+在 Keil µVision 的 **Options for Target → Debug** 选择 **CMSIS-DAP Debugger**。打开 **Settings**，在 **SW** 模式选择 `ESP32S3 CMSIS-DAP (NET)`，以序列号 `ESP32S3-NET-0001` 为准。在 **Utilities** 选 **Use Debug Driver**，让下载和仿真使用同一个探针。
+
+### 4. HEX 烧录、读保护 / 写保护设置与芯片算法拉取（远程与有线 USB 均兼容）
+
+`dap-usb-gui.exe` 内置 **「HEX 烧录与保护」** 标签页，`dap-usb.exe` 同时提供完整的命令行参数，无缝兼容 **有线物理 USB**、**无线虚拟 USB** 与 **免虚拟 USB 驱动的 Tailcat / 局域网远程直连**：
+
+nRF52 开启 APPROTECT 后可解锁（经 CTRL-AP 擦除整片 Flash、UICR 与 RAM）。较新硬件版本（如 nRF52832 G 版、nRF52840 F 版及以后）还需要固件本身关闭 APPROTECT（nRF MDK 8.45.0 及以上），否则复位或重新上电后会重新锁定。
+
+```powershell
+# 1. 选择目标芯片自动匹配算法（优先级：本地缓存 .FLM → 免算法内置直驱 → 自动联网拉取到本地）
+.\dap-usb.exe -list-chips
+.\dap-usb.exe -chip STM32F407VG
+.\dap-usb.exe -pull-algo STM32F1
+.\dap-usb.exe -list-algos
+
+# 2. 通过本地 USB（物理有线或已挂载的无线虚拟 USB）识别芯片、读取芯片 Flash 为 HEX 并烧录 HEX
+.\dap-usb.exe -usb auto -probe-target
+.\dap-usb.exe -usb auto -chip STM32F103C8 -read-hex dump.hex -read-addr 0x08000000 -read-size 65536
+.\dap-usb.exe -usb auto -chip STM32F103C8 -flash-hex firmware.hex -verify -reset
+
+# 3. 免驱动远程直连烧录 HEX，并在烧录校验完成后自动开启读保护 (Level 1) 与前 4 个扇区写保护
+#    若芯片已开启读保护，-auto-unlock 会先要求确认（将整片擦除），脚本中附加 -yes 跳过
+.\dap-usb.exe -pair-key -flash-hex firmware.hex -auto-unlock -rdp level1 -wrp range:0-3
+
+# 4. 单独解除芯片读保护（回退 Level 0，自动触发全片擦除）与全部写保护（脚本中可附加 -yes 跳过交互确认）
+.\dap-usb.exe -usb auto -rdp off -wrp off -yes
+```
 
 ### 会话与版本兼容性
 

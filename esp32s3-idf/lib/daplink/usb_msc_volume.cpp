@@ -294,9 +294,13 @@ void scan_and_process_once()
         esp_err_t prog_err = flash_algo::program_target(selection, target, image.segments);
 
         // If built-in algorithm failed or unsupported, try FLM file
+        std::string algorithm = selection.algorithm_name;
         if (prog_err != ESP_OK) {
             std::string flm_path = find_flm_file();
-            if (!flm_path.empty()) {
+            if (flm_path.empty()) {
+                algorithm += "\nNo .FLM found: put the chip's FLM file in the algo folder";
+            } else {
+                algorithm = "FLM " + flm_path.substr(flm_path.rfind('/') + 1);
                 ESP_LOGI(kTag, "Built-in algorithm failed, trying FLM: %s", flm_path.c_str());
                 // Determine RAM size based on known devices
                 uint32_t ram_size = kDefaultRamSize;
@@ -318,7 +322,7 @@ void scan_and_process_once()
             ESP_LOGE(kTag, "Programming failed: %s", esp_err_to_name(prog_err));
             board_config::notify_error(8000);
             write_status_files("PROGRAM FAILED",
-                               std::string("Algorithm: ") + selection.algorithm_name + "\nTarget: " + target.name + "\n",
+                               "Algorithm: " + algorithm + "\nTarget: " + target.name + "\n",
                                false);
             continue;
         }
@@ -328,7 +332,7 @@ void scan_and_process_once()
         delete_hex_files();
         write_status_files("PROGRAM OK",
                            std::string("Target family: ") + target_probe::family_name(selection.family) +
-                               "\nAlgorithm: " + selection.algorithm_name + "\nFile: " + entry->d_name + "\n",
+                               "\nAlgorithm: " + algorithm + "\nFile: " + entry->d_name + "\n",
                            true);
         break;
     }

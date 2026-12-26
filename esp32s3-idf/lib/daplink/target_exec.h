@@ -12,8 +12,10 @@ namespace target_exec {
 struct RamLayout {
     uint32_t ram_base;      // Start of target SRAM
     uint32_t ram_size;      // Total SRAM size
+    uint32_t code_base;     // Virtual base address from FLM ELF
     uint32_t code_addr;     // Where algorithm code starts (= ram_base)
     uint32_t code_size;     // Size of algorithm code
+    uint32_t static_base;   // RWPI StaticBase address loaded into R9
     uint32_t bkpt_addr;     // Address of BKPT instruction (after code)
     uint32_t stack_ptr;     // Stack pointer (grows down from here)
     uint32_t buf_addr;      // Programming data buffer address

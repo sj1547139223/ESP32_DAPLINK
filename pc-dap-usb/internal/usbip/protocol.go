@@ -40,20 +40,20 @@ type InterfaceSummary struct {
 }
 
 type DeviceSummary struct {
-	Path                string
-	BusID               string
-	BusNum              uint32
-	DevNum              uint32
-	Speed               uint32
-	IDVendor            uint16
-	IDProduct           uint16
-	BcdDevice           uint16
-	DeviceClass         uint8
-	DeviceSubClass      uint8
-	DeviceProtocol      uint8
-	ConfigurationValue  uint8
-	NumConfigurations   uint8
-	Interfaces          []InterfaceSummary
+	Path               string
+	BusID              string
+	BusNum             uint32
+	DevNum             uint32
+	Speed              uint32
+	IDVendor           uint16
+	IDProduct          uint16
+	BcdDevice          uint16
+	DeviceClass        uint8
+	DeviceSubClass     uint8
+	DeviceProtocol     uint8
+	ConfigurationValue uint8
+	NumConfigurations  uint8
+	Interfaces         []InterfaceSummary
 }
 
 func (d DeviceSummary) encodeDeviceEntry() []byte {

@@ -40,8 +40,8 @@ var (
 	procSetupDiGetDeviceRegistryPropertyW = modSetupAPI.NewProc("SetupDiGetDeviceRegistryPropertyW")
 	procSetupDiDestroyDeviceInfoList      = modSetupAPI.NewProc("SetupDiDestroyDeviceInfoList")
 
-	modIPHlpAPI            = syscall.NewLazyDLL("iphlpapi.dll")
-	procGetIpForwardTable  = modIPHlpAPI.NewProc("GetIpForwardTable")
+	modIPHlpAPI           = syscall.NewLazyDLL("iphlpapi.dll")
+	procGetIpForwardTable = modIPHlpAPI.NewProc("GetIpForwardTable")
 
 	modAdvapi32       = syscall.NewLazyDLL("advapi32.dll")
 	procRegEnumValueW = modAdvapi32.NewProc("RegEnumValueW")

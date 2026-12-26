@@ -27,6 +27,9 @@
         <button class="nav-item active" data-tab="connect">
           <span class="nav-dot"></span>连接与参数
         </button>
+        <button class="nav-item" data-tab="flash">
+          <span class="nav-dot"></span>HEX 烧录与保护
+        </button>
         <button class="nav-item" data-tab="probe">
           <span class="nav-dot"></span>探针 U 盘配网
         </button>
@@ -354,6 +357,373 @@
               <button type="button" id="btnCopyCmd" class="btn ghost xs">复制命令</button>
             </div>
             <pre class="cmd-pre mono" id="cmdPreview">.\dap-usb.exe -tailcat -gateway-portmap</pre>
+          </div>
+        </section>
+
+        <!-- TAB: HEX FLASHING, READ/WRITE PROTECTION & CMSIS-PACK ALGORITHMS -->
+        <section class="tab-pane" id="tab-flash">
+          <div class="telemetry-grid">
+            <div class="metric-card">
+              <div class="metric-label">目标 MCU 芯片</div>
+              <div class="metric-value" id="flashMetricChip">未探测</div>
+              <div class="metric-sub mono" id="flashMetricChipSub">点击下方「连接并识别芯片」</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">
+                <span>读保护状态 (RDP)</span>
+                <span class="pill" id="flashMetricRdpPill">待读取</span>
+              </div>
+              <div class="metric-value" id="flashMetricRdp" style="font-size:14px">—</div>
+              <div class="metric-sub mono" id="flashMetricRdpReg">Option Bytes 未读取</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">
+                <span>写保护状态 (WRP)</span>
+                <span class="pill" id="flashMetricWrpPill">待读取</span>
+              </div>
+              <div class="metric-value" id="flashMetricWrp" style="font-size:14px">—</div>
+              <div class="metric-sub mono" id="flashMetricWrpSub">支持解除或按扇区保护</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">待烧录固件 / 本地算法</div>
+              <div class="metric-value mono" id="flashMetricHex" style="font-size:14px">未加载 HEX</div>
+              <div class="metric-sub mono" id="flashMetricAlgoSub">本地已缓存 0 个 .FLM 算法</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>烧录通道与目标芯片探测（远程与有线 USB 统一兼容）</h2>
+                <span class="muted">支持物理 USB 直插 (ESP32S3-0001)、已挂载无线虚拟 USB (ESP32S3-NET-0001) 及免驱动远程 Tailcat / 局域网直连</span>
+              </div>
+              <div class="inline-actions">
+                <button type="button" id="btnRefreshUsbProbes" class="btn ghost sm">刷新 USB 探针</button>
+                <button type="button" id="btnProbeTarget" class="btn primary sm">连接并识别芯片</button>
+              </div>
+            </div>
+
+            <div class="field-row three" style="align-items:end; margin-bottom:0">
+              <div class="field">
+                <label>通信通道模式</label>
+                <div class="segmented" id="flashChannelSegment" style="margin-bottom:0">
+                  <button type="button" class="seg-btn active" data-ch="auto">自动兼容</button>
+                  <button type="button" class="seg-btn" data-ch="usb">本地 USB</button>
+                  <button type="button" class="seg-btn" data-ch="remote">远程网络直连</button>
+                </div>
+              </div>
+              <div class="field" id="flashUsbProbeField">
+                <label for="flashUsbSelect">本地 USB CMSIS-DAP 探针（物理有线 / 无线虚拟）</label>
+                <select id="flashUsbSelect" class="input mono"></select>
+              </div>
+              <div class="field">
+                <label for="flashSwdClock">SWD 时钟频率</label>
+                <select id="flashSwdClock" class="input mono">
+                  <option value="500000">500 kHz（长线 / 抗干扰兜底）</option>
+                  <option value="1000000">1 MHz（选项字节 / 稳定）</option>
+                  <option value="2000000" selected>2 MHz（推荐默认）</option>
+                  <option value="4000000">4 MHz（高速烧录）</option>
+                  <option value="8000000">8 MHz（短线极速）</option>
+                </select>
+              </div>
+            </div>
+            <div class="hint" id="flashChannelHint" style="margin-top:8px">
+              「自动兼容」优先使用已挂载的虚拟 USB 或已插入的物理 USB 探针；若本机未插 USB 且未启动虚拟 USB，则直接复用「连接与参数」页的 Tailcat 口令/局域网参数远程连接。
+            </div>
+
+            <div class="divider"></div>
+            <div class="field-row three" style="align-items:end; margin-bottom:0">
+              <div class="field">
+                <label for="flashChipFilter">筛选 / 输入芯片型号</label>
+                <input id="flashChipFilter" type="text" class="input compact mono" placeholder="输入型号筛选或回车自定义（如 F407 / G030 / PY32）">
+              </div>
+              <div class="field">
+                <div class="field-head">
+                  <label for="flashChipSelect">选择目标芯片（选型后自动匹配算法）</label>
+                  <span class="pill" id="chipAlgoStrategyPill">待选型</span>
+                </div>
+                <select id="flashChipSelect" class="input mono"></select>
+              </div>
+              <div class="field">
+                <label>自动算法解析（本地 .FLM → 内置直驱 → 联网拉取）</label>
+                <button type="button" id="btnResolveChipAlgo" class="btn primary sm full">自动匹配 / 拉取算法</button>
+              </div>
+            </div>
+            <div class="hint" id="chipAlgoStrategyHint" style="margin-top:6px">
+              选择芯片后自动按「本地缓存 .FLM → 内置免算法直驱 → 网上按需拉取到本地」优先级选定烧录算法，并同步设置默认读取地址与 SRAM 参数。
+            </div>
+          </div>
+
+          <div class="two-col">
+            <!-- LEFT: HEX FIRMWARE FLASHING -->
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>HEX 固件烧录</h2>
+                  <span class="muted">原生解析 Intel HEX (.hex/.ihex)，兼容 .bin 指定基址</span>
+                </div>
+                <span class="tag-mono" id="hexFormatBadge">Intel HEX</span>
+              </div>
+
+              <input id="hexFileInput" type="file" accept=".hex,.ihex,.ihx,.bin" class="hidden">
+              <div class="hex-dropzone" id="hexDropZone">
+                <div class="hex-drop-title" id="hexDropTitle">点击选择或拖拽 .hex 固件文件到此处</div>
+                <div class="hex-drop-sub mono" id="hexDropMeta">支持多段地址自动合并与校验和检查（亦支持 .bin）</div>
+              </div>
+
+              <div class="field hidden" id="binAddrField" style="margin-top:10px">
+                <label for="flashBinAddr">BIN 固件起始烧录地址 <code class="flag">.bin 基址</code></label>
+                <input id="flashBinAddr" type="text" class="input compact mono" value="0x08000000" placeholder="0x08000000">
+              </div>
+
+              <div class="field" style="margin-top:10px">
+                <div class="field-head">
+                  <label for="flashAlgoSelect">目标芯片烧录算法 <code class="flag">.FLM</code></label>
+                  <button type="button" id="btnJumpPullAlgo" class="link-btn">去下方拉取更多芯片算法 ↓</button>
+                </div>
+                <select id="flashAlgoSelect" class="input mono"></select>
+              </div>
+
+              <div class="field-row two">
+                <div class="field">
+                  <label for="flashEraseMode">擦除策略</label>
+                  <select id="flashEraseMode" class="input">
+                    <option value="sector" selected>按需擦除固件覆盖的扇区（保留其余区域数据）</option>
+                    <option value="chip">全片擦除 (EraseChip)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>高级 SRAM 参数（留空自动匹配）</label>
+                  <div class="field-row two" style="margin-bottom:0">
+                    <input id="flashRamBase" type="text" class="input compact mono" placeholder="RAM 基址 0x20000000">
+                    <input id="flashRamSize" type="number" min="0" step="1024" class="input compact mono" placeholder="RAM 字节数 自动">
+                  </div>
+                </div>
+              </div>
+
+              <div class="switch-list">
+                <label class="switch-row compact-sw">
+                  <div>
+                    <div class="sw-title">烧录后回读逐字节校验 (Verify)</div>
+                    <div class="sw-desc">编程结束后回读目标 Flash 并核对每个数据段，确保零误码。</div>
+                  </div>
+                  <input type="checkbox" id="flashVerify" class="toggle" checked>
+                </label>
+                <label class="switch-row compact-sw">
+                  <div>
+                    <div class="sw-title">若芯片已开启保护，烧录前自动解锁</div>
+                    <div class="sw-desc">注意：从读保护 Level 1 降级解锁会触发芯片硬件全片擦除。</div>
+                  </div>
+                  <input type="checkbox" id="flashAutoUnlock" class="toggle">
+                </label>
+                <label class="switch-row compact-sw">
+                  <div>
+                    <div class="sw-title">烧录校验完成后同时应用右侧「读/写保护」设置</div>
+                    <div class="sw-desc">适合量产一键「烧录 + 校验 + 上读/写保护锁」。</div>
+                  </div>
+                  <input type="checkbox" id="flashApplyProtAfter" class="toggle">
+                </label>
+                <label class="switch-row compact-sw">
+                  <div>
+                    <div class="sw-title">完成后自动复位并运行固件</div>
+                    <div class="sw-desc">触发系统复位与 nRST 释放，使新固件立即启动。</div>
+                  </div>
+                  <input type="checkbox" id="flashResetAfter" class="toggle" checked>
+                </label>
+              </div>
+
+              <div class="flash-progress-wrap">
+                <div class="flash-progress-head">
+                  <span id="flashProgressStage" class="muted">就绪</span>
+                  <span id="flashProgressPct" class="mono">0%</span>
+                </div>
+                <div class="flash-progress-track">
+                  <div class="flash-progress-fill" id="flashProgressFill" style="width:0%"></div>
+                </div>
+              </div>
+
+              <div class="btn-row two" style="margin-top:10px">
+                <button type="button" id="btnStartFlash" class="btn primary lg">开始烧录 HEX</button>
+                <button type="button" id="btnCancelFlash" class="btn ghost sm danger-text" disabled>取消任务</button>
+              </div>
+            </div>
+
+            <!-- RIGHT: READ PROTECTION (RDP) & WRITE PROTECTION (WRP) -->
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>读保护 (RDP) 与 写保护 (WRP) 设置</h2>
+                  <span class="muted">可单独读写选项字节，也可配合左侧烧录完成后自动上锁</span>
+                </div>
+                <div class="inline-actions">
+                  <button type="button" id="btnReadProt" class="btn ghost xs">读取当前状态</button>
+                  <button type="button" id="btnQuickUnlockChip" class="btn ghost xs danger-text" title="解除读保护 Level 0 并清除全部扇区写保护">一键全片解锁</button>
+                </div>
+              </div>
+
+              <div class="info-box" id="protLiveBanner">
+                点击「读取当前状态」或「连接并识别芯片」查看目标 MCU 实时读保护与写保护配置。支持芯片处于 RDP Level 1 锁定状态下直接连接解锁。
+              </div>
+
+              <div class="field" style="margin-top:10px">
+                <label for="protRdpSelect">读保护级别设置 <code class="flag">Readout Protection (RDP)</code></label>
+                <select id="protRdpSelect" class="input">
+                  <option value="keep" selected>保持当前读保护状态不变</option>
+                  <option value="level0">关闭读保护 (Level 0 · 若已加密将触发硬件全片擦除解锁)</option>
+                  <option value="level1">开启读保护 (Level 1 · 禁止外部调试器读出 Flash 固件)</option>
+                </select>
+                <div class="hint">安全保护：系统已硬件级禁止写入 Level 2 (0xCC)，防止永久熔断目标芯片 SWD 调试口。</div>
+              </div>
+
+              <div class="field" style="margin-top:10px">
+                <label for="protWrpSelect">写保护范围设置 <code class="flag">Write Protection (WRP)</code></label>
+                <select id="protWrpSelect" class="input">
+                  <option value="keep" selected>保持当前写保护状态不变</option>
+                  <option value="none">解除全部扇区写保护</option>
+                  <option value="all">开启全片写保护（禁止擦写全部扇区）</option>
+                  <option value="range">按起始 – 结束扇区 / 页区间保护（如保护 Bootloader）</option>
+                  <option value="mask">按十六进制扇区组位掩码保护 (bit=1 表示保护)</option>
+                </select>
+              </div>
+
+              <div class="field-row two hidden" id="protRangeFields">
+                <div class="field">
+                  <label for="protStartSector">起始保护扇区 / 页编号</label>
+                  <input id="protStartSector" type="number" min="0" max="511" value="0" class="input compact mono">
+                </div>
+                <div class="field">
+                  <label for="protEndSector">结束保护扇区 / 页编号（含）</label>
+                  <input id="protEndSector" type="number" min="0" max="511" value="3" class="input compact mono">
+                </div>
+              </div>
+
+              <div class="field hidden" id="protMaskField">
+                <label for="protMaskInput">32 位扇区组保护掩码 <code class="flag">1=保护, 0=不保护</code></label>
+                <input id="protMaskInput" type="text" class="input compact mono" value="0x0000000F" placeholder="例如 0x0000000F（保护前 4 个扇区组）">
+              </div>
+
+              <details class="nested-details" style="margin-top:10px">
+                <summary class="muted clickable-summary">
+                  <span>高级：使用芯片专用选项字节算法 (*_OPT.FLM / *_OB.FLM) 自定义烧录</span>
+                </summary>
+                <div style="margin-top:10px; display:flex; flex-direction:column; gap:8px;">
+                  <div class="field">
+                    <label for="protOptAlgoSelect">选项字节算法 (*_OPT.FLM)</label>
+                    <select id="protOptAlgoSelect" class="input compact mono"></select>
+                  </div>
+                  <div class="field">
+                    <label for="protOptHexInput">选项字节原始十六进制数据（留空则使用上方标准 RDP/WRP 驱动）</label>
+                    <input id="protOptHexInput" type="text" class="input compact mono" placeholder="例如 A5 5A FF 00 FF 00 FF 00">
+                  </div>
+                </div>
+              </details>
+
+              <div style="margin-top:14px">
+                <button type="button" id="btnApplyProtOnly" class="btn primary sm full">单独应用读 / 写保护设置</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- CARD 3: HEX VIEWER & TARGET FLASH READBACK WINDOW -->
+          <div class="card" id="hexViewerCard">
+            <div class="card-head">
+              <div>
+                <h2>HEX 数据查看与芯片读取窗口</h2>
+                <span class="muted" id="hexViewMetaBadge">加载本地 .hex/.bin 或读取目标芯片 Flash 后，将在此实时显示十六进制与 Intel HEX 内容</span>
+              </div>
+              <div class="inline-actions">
+                <div class="segmented compact-seg" id="hexViewSourceSeg">
+                  <button type="button" class="seg-btn active" data-src="loaded">已加载固件</button>
+                  <button type="button" class="seg-btn" data-src="read">芯片读取内容</button>
+                </div>
+                <div class="segmented compact-seg" id="hexViewModeSeg">
+                  <button type="button" class="seg-btn active" data-mode="dump">Hex + ASCII</button>
+                  <button type="button" class="seg-btn" data-mode="ihex">Intel HEX 原文</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="hex-toolbar">
+              <div class="hex-toolbar-group">
+                <span class="muted" style="font-size:11.5px; white-space:nowrap">读取起始地址</span>
+                <input id="readFlashAddr" type="text" class="input xs mono" style="width:108px" value="0x08000000" placeholder="0x08000000">
+                <span class="muted" style="font-size:11.5px; white-space:nowrap">读取长度</span>
+                <select id="readFlashLen" class="input xs mono" style="width:132px">
+                  <option value="0">自动 (按芯片容量)</option>
+                  <option value="4096">4 KB (0x1000)</option>
+                  <option value="16384">16 KB (0x4000)</option>
+                  <option value="32768">32 KB (0x8000)</option>
+                  <option value="65536" selected>64 KB (0x10000)</option>
+                  <option value="131072">128 KB (0x20000)</option>
+                  <option value="262144">256 KB (0x40000)</option>
+                  <option value="524288">512 KB (0x80000)</option>
+                  <option value="1048576">1 MB (0x100000)</option>
+                </select>
+                <button type="button" id="btnReadChipFlash" class="btn primary xs">读取芯片 Flash</button>
+                <button type="button" id="btnUseReadAsLoaded" class="btn ghost xs" disabled title="将从芯片读出的数据直接作为待烧录固件，便于备份克隆">读出载入待烧录</button>
+              </div>
+              <div class="hex-toolbar-group">
+                <button type="button" id="btnExportHex" class="btn ghost xs" disabled>导出 .hex</button>
+                <button type="button" id="btnExportBin" class="btn ghost xs" disabled>导出 .bin</button>
+                <button type="button" id="btnHexCopyPage" class="btn ghost xs" disabled>复制本页</button>
+              </div>
+            </div>
+
+            <div class="hex-toolbar hex-nav-bar">
+              <div class="hex-toolbar-group">
+                <select id="hexViewSegSelect" class="input xs mono" style="min-width:170px">
+                  <option value="0">无数据段</option>
+                </select>
+                <input id="hexJumpAddr" type="text" class="input xs mono" style="width:108px" placeholder="跳转地址 0x...">
+                <button type="button" id="btnHexJump" class="btn ghost xs">跳转</button>
+                <input id="hexFindInput" type="text" class="input xs mono" style="width:130px" placeholder="搜字节如 DE AD">
+                <button type="button" id="btnHexFind" class="btn ghost xs">查找</button>
+                <button type="button" id="btnHexSkipFF" class="btn ghost xs" title="跳过连续 0xFF 空白区定位有效代码">跳过全 FF</button>
+              </div>
+              <div class="hex-toolbar-group">
+                <span id="hexDiffBadge" class="pill warn hidden">差异 0 B</span>
+                <button type="button" id="btnHexPrev" class="btn ghost xs" disabled>上一页</button>
+                <span id="hexViewPageInfo" class="mono muted" style="font-size:11.5px; min-width:74px; text-align:center">0 / 0 页</span>
+                <button type="button" id="btnHexNext" class="btn ghost xs" disabled>下一页</button>
+              </div>
+            </div>
+
+            <div class="hex-viewport mono" id="hexViewport">
+              <div class="hex-empty">尚未加载本地 HEX 固件，也尚未读取目标芯片 Flash。点击上方选择 `.hex` 文件或点「读取芯片 Flash」即可在此浏览内容。</div>
+            </div>
+          </div>
+
+          <!-- CARD 4: CMSIS-PACK ONLINE PULL & LOCAL ALGORITHM REPOSITORY -->
+          <div class="card" id="algoRepoCard">
+            <div class="card-head">
+              <div>
+                <h2>芯片烧录算法库（不同芯片按需拉取 .FLM 算法到本地）</h2>
+                <span class="muted" id="algoDirHint">支持在线秒级按需提取 CMSIS-Pack (.pack) 中的 .FLM 算法、本机 Keil 扫描与本地文件导入</span>
+              </div>
+              <div class="inline-actions">
+                <button type="button" id="btnScanLocalKeil" class="btn ghost xs">扫描本机 Keil / Pack</button>
+                <button type="button" id="btnImportAlgoFile" class="btn ghost xs">导入本地 .FLM / .pack</button>
+                <button type="button" id="btnRefreshPidx" class="btn ghost xs">同步 Keil 官方全量索引 (1000+)</button>
+                <input id="algoFileInput" type="file" accept=".flm,.FLM,.pack,.zip" class="hidden">
+              </div>
+            </div>
+
+            <div class="drive-bar" style="margin-bottom:10px">
+              <input id="algoSearchInput" type="text" class="input mono" placeholder="输入芯片型号检索（如 STM32F1, STM32F4, STM32G0, GD32, APM32, PY32, nRF52）或直接粘贴 .pack/.FLM 下载 URL">
+              <input id="algoFilterInput" type="text" class="input compact mono" style="max-width:170px" placeholder="可选过滤词 (如 128)">
+              <button type="button" id="btnPullDirectUrl" class="btn primary sm">检索 / 直接拉取</button>
+            </div>
+
+            <div class="two-col">
+              <div>
+                <div class="sub-heading">在线可拉取 CMSIS-Pack 芯片支持包</div>
+                <div id="algoCatalogList" class="list-box algo-list-box">加载中...</div>
+              </div>
+              <div>
+                <div class="sub-heading">本地已缓存 .FLM 烧录算法 (<span id="algoCachedCount">0</span>)</div>
+                <div id="algoCachedList" class="list-box algo-list-box">尚未缓存算法，请从左侧点击「拉取到本地」或扫描本机 Keil。</div>
+              </div>
+            </div>
           </div>
         </section>
 

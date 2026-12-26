@@ -73,9 +73,10 @@ type BridgeStatus struct {
 }
 
 type SSEEvent struct {
-	Type   string `json:"type"` // "status" | "log" | "clear"
+	Type   string `json:"type"` // "status" | "log" | "clear" | "flash_progress"
 	Status any    `json:"status,omitempty"`
 	Log    any    `json:"log,omitempty"`
+	Flash  any    `json:"flash,omitempty"`
 }
 
 type BridgeRunner struct {
@@ -181,6 +182,12 @@ func (r *BridgeRunner) Subscribe() (chan SSEEvent, BridgeStatus, []LogEntry) {
 func (r *BridgeRunner) Unsubscribe(ch chan SSEEvent) {
 	r.mu.Lock()
 	delete(r.subs, ch)
+	r.mu.Unlock()
+}
+
+func (r *BridgeRunner) BroadcastEvent(ev SSEEvent) {
+	r.mu.Lock()
+	r.broadcastLocked(ev)
 	r.mu.Unlock()
 }
 

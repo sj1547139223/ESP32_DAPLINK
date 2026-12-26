@@ -518,6 +518,34 @@ func main() {
 		flagPacketSize     = flag.Uint("packet-size", 512, "CMSIS-DAP v2 WinUSB packet size in bytes (64-1088; HID is always 64)")
 		flagPacketCount    = flag.Uint("packet-count", 8, "CMSIS-DAP pipeline packet count (1-16)")
 		flagVerbose        = flag.Bool("v", false, "Verbose Tailcat/USBIP logs")
+
+		// Direct HEX/BIN flashing, Read/Write protection, and CMSIS-Pack algorithm flags (compatible with both USB and Remote)
+		flagUSB           = flag.String("usb", "", "Use local USB CMSIS-DAP probe for flashing/protection ('auto', 'physical', 'net', or serial)")
+		flagListUSB       = flag.Bool("list-usb", false, "List connected local USB CMSIS-DAP probes (physical wired & virtual wireless)")
+		flagProbeTarget   = flag.Bool("probe-target", false, "Identify connected target MCU and display Read/Write protection status")
+		flagChip          = flag.String("chip", "", "Select target MCU chip model (auto-picks local .FLM -> built-in direct -> online pull; e.g. STM32F407VG, STM32G030C8)")
+		flagListChips     = flag.Bool("list-chips", false, "List built-in selectable MCU chip presets")
+		flagFlashHex      = flag.String("flash-hex", "", "Flash an Intel HEX (.hex) or binary (.bin) file to target MCU over USB or Remote")
+		flagReadHex       = flag.String("read-hex", "", "Read target MCU Flash and save as Intel HEX (.hex) or binary (.bin)")
+		flagReadAddr      = flag.String("read-addr", "", "Start Flash address for -read-hex (default: target chip Flash base, e.g. 0x08000000)")
+		flagReadSize      = flag.Uint("read-size", 0, "Byte length to read for -read-hex (0 = auto from chip Flash size)")
+		flagBinAddr       = flag.String("bin-addr", "", "Base Flash address when -flash-hex points to a raw .bin file (default: chip Flash base or 0x08000000)")
+		flagFLM           = flag.String("flm", "", "Path or local algorithm name of .FLM flash algorithm (auto-matched if omitted)")
+		flagPullAlgo      = flag.String("pull-algo", "", "Pull .FLM flash algorithms for chip series or .pack/.FLM URL into local library (e.g. STM32F1, STM32G0, GD32F30x)")
+		flagPullFilter    = flag.String("pull-filter", "", "Optional filename filter when pulling .FLM algorithms from a CMSIS-Pack")
+		flagListAlgos     = flag.Bool("list-algos", false, "List locally cached .FLM flash algorithms")
+		flagScanKeilAlgos = flag.Bool("scan-keil-algos", false, "Scan local Keil MDK / Arm Packs directories and import .FLM algorithms")
+		flagAlgoDir       = flag.String("algo-dir", "", "Custom local .FLM algorithm cache directory")
+		flagEraseMode     = flag.String("erase", "sector", "Flash erase mode: 'sector' (needed sectors only) or 'chip' (full mass erase)")
+		flagVerifyFlash   = flag.Bool("verify", true, "Verify Flash memory contents after programming")
+		flagResetAfter    = flag.Bool("reset", true, "Reset and run target MCU after programming")
+		flagAutoUnlock    = flag.Bool("auto-unlock", false, "Automatically clear Read/Write protection before flashing if target is locked")
+		flagRDP           = flag.String("rdp", "keep", "Configure Read Protection: keep | off (Level 0, mass-erases if locked) | level1")
+		flagWRP           = flag.String("wrp", "keep", "Configure Write Protection: keep | off | all | range:<start>-<end> | mask:0xHEX")
+		flagSWDClock      = flag.Uint("swd-clock", 2000000, "SWD debug clock in Hz for flashing/probing")
+		flagRAMBase       = flag.String("ram-base", "", "Override target SRAM base address for .FLM execution (e.g. 0x20000000)")
+		flagRAMSize       = flag.Uint("ram-size", 0, "Override target SRAM size in bytes for .FLM execution")
+		flagYes           = flag.Bool("yes", false, "Skip interactive confirmation for destructive operations (-erase chip, -rdp off, -auto-unlock of a read-protected chip)")
 	)
 	flag.Parse()
 	if err := validateAttach(*flagListen, *flagAttach); err != nil {
@@ -549,6 +577,53 @@ func main() {
 
 	if *flagDirectOnly {
 		*flagAllowRelay = false
+	}
+
+	flashFlags := cliFlashFlags{
+		USB:            *flagUSB,
+		ListUSB:        *flagListUSB,
+		ProbeTarget:    *flagProbeTarget,
+		Chip:           *flagChip,
+		ListChips:      *flagListChips,
+		FlashFile:      *flagFlashHex,
+		ReadHexOut:     *flagReadHex,
+		ReadAddr:       *flagReadAddr,
+		ReadSize:       *flagReadSize,
+		BinBaseAddr:    *flagBinAddr,
+		FLMSelector:    *flagFLM,
+		PullAlgo:       *flagPullAlgo,
+		PullFilter:     *flagPullFilter,
+		ListAlgos:      *flagListAlgos,
+		ScanKeilAlgos:  *flagScanKeilAlgos,
+		EraseMode:      *flagEraseMode,
+		Verify:         *flagVerifyFlash,
+		ResetAfter:     *flagResetAfter,
+		AutoUnlock:     *flagAutoUnlock,
+		RDP:            *flagRDP,
+		WRP:            *flagWRP,
+		SWDClockHz:     *flagSWDClock,
+		RAMBase:        *flagRAMBase,
+		RAMSize:        *flagRAMSize,
+		AlgoDir:        *flagAlgoDir,
+		Yes:            *flagYes,
+		Tailcat:        *flagTailcat,
+		Invite:         invite,
+		PairKeyStdin:   *flagPairKey,
+		DerpHost:       *flagDerpHost,
+		DerpPort:       *flagDerpPort,
+		StunPort:       *flagStunPort,
+		VerifyCert:     *flagVerifyCert,
+		AllowRelay:     *flagAllowRelay,
+		GatewayPortmap: *flagGatewayPortmap,
+		LANHost:        strings.TrimSpace(*flagLAN),
+		Discover:       *flagDiscover,
+		Port:           *flagPort,
+	}
+	if flashFlags.isActionRequested() {
+		if err := runCLIFlashTools(ctx, flashFlags, logf); err != nil {
+			log.Fatalf("flash/protection error: %v", err)
+		}
+		return
 	}
 
 	// Mode 1: LAN auto-discovery (supports dynamic re-discovery if probe boots late or changes IP)

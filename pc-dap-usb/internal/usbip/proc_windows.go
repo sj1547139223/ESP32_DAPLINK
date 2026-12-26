@@ -19,8 +19,8 @@ const (
 )
 
 var (
-	modShell32USBIP      = syscall.NewLazyDLL("shell32.dll")
-	procShellExecuteExW  = modShell32USBIP.NewProc("ShellExecuteExW")
+	modShell32USBIP     = syscall.NewLazyDLL("shell32.dll")
+	procShellExecuteExW = modShell32USBIP.NewProc("ShellExecuteExW")
 )
 
 type shellExecuteInfoW struct {

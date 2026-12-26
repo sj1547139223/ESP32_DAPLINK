@@ -28,7 +28,8 @@
 namespace {
 
 const char *kTag = "wifi_debug";
-constexpr int8_t kWifiTxPowerQdbm = 60; // 15 dBm (unit: 0.25 dBm)
+// Higher TX power couples into the SWD wires and corrupts transfers.
+constexpr int8_t kWifiTxPowerQdbm = 34; // 8.5 dBm (unit: 0.25 dBm)
 
 char g_ssid[33] = {};
 char g_password[65] = {};

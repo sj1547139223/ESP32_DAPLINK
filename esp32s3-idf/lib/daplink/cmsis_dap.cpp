@@ -222,6 +222,7 @@ void release_session(Transport &transport)
     if (!transport.connected.exchange(false)) return;
     if (g_usb.connected || g_network.connected) return;
     swd::disconnect();
+    swd::reset_recovery_state();
     ESP_LOGW(kTag, "=== SESSION SUMMARY v2: xfer=%lu block=%lu fault=%lu mismatch=%lu ap_r=%lu ap_w=%lu last_sel=0x%lx ===",
              (unsigned long)g_stat_xfer, (unsigned long)g_stat_block,
              (unsigned long)g_stat_fault, (unsigned long)g_stat_mismatch,
@@ -259,6 +260,7 @@ size_t handle_swj_clock(const uint8_t *buffer, size_t length)
 size_t handle_swj_sequence(const uint8_t *buffer, size_t length)
 {
     clear_response(kCmdSwjSequence);
+    swd::reset_recovery_state();
     if (length >= 2) {
         // Ensure level-shifter A->B direction and GPIO output are enabled for SWJ sequence
         gpio_set_level(board_config::kSwdDirPin, 1);
@@ -269,8 +271,11 @@ size_t handle_swj_sequence(const uint8_t *buffer, size_t length)
             for (int bit = 0; bit < 8 && bit_index < count; ++bit, ++bit_index) {
                 gpio_set_level(board_config::kSwdOutputPin, (buffer[byte_index] >> bit) & 0x1U);
                 gpio_set_level(board_config::kSwclkPin, 0);
+                // Reading GPIO waits for posted writes, so Wi-Fi bus traffic cannot squeeze edges.
+                (void)gpio_get_level(board_config::kSwclkPin);
                 esp_rom_delay_us(1);
                 gpio_set_level(board_config::kSwclkPin, 1);
+                (void)gpio_get_level(board_config::kSwclkPin);
                 esp_rom_delay_us(1);
             }
         }
@@ -331,6 +336,8 @@ size_t handle_swj_pins(const uint8_t *buffer, size_t length)
         const uint8_t pin_select = buffer[2];
         const uint32_t wait_us = get_u32_le(buffer, 3, length);
 
+        if (pin_select & 0x03) swd::reset_recovery_state();  // Host clocks the target itself
+
         // Set selected pin outputs
         if (pin_select & (1 << 0)) {  // SWCLK
             gpio_set_level(board_config::kSwclkPin, (pin_output >> 0) & 1);
@@ -346,10 +353,12 @@ size_t handle_swj_pins(const uint8_t *buffer, size_t length)
                 // nRESET asserted LOW: drive hardware pin + software SYSRESETREQ
                 gpio_set_level(board_config::kNrstPin, 0);
                 // Also trigger SYSRESETREQ via AIRCR (for targets without nRST wired)
-                swd::write_dp(0x08, 0x00000000);       // SELECT = 0
-                swd::raw_transfer(true, false, 0x04, 0xE000ED0C);  // TAR = AIRCR
-                swd::raw_transfer(true, false, 0x0C, 0x05FA0004);  // DRW = VECTKEY|SYSRESETREQ
-                ESP_LOGW(kTag, "nRESET assert LOW (HW GPIO%d + SW AIRCR)", board_config::kNrstPin);
+                // Never send the reset key to a stale TAR if the target stopped answering.
+                if (swd::write_dp(0x08, 0).error == ESP_OK &&
+                    swd::raw_transfer(true, false, 0x04, 0xE000ED0C).error == ESP_OK) {
+                    swd::raw_transfer(true, false, 0x0C, 0x05FA0004);
+                }
+                ESP_LOGW(kTag, "nRESET assert LOW (GPIO%d)", board_config::kNrstPin);
             } else {
                 // nRESET deasserted HIGH
                 gpio_set_level(board_config::kNrstPin, 1);
@@ -482,14 +491,17 @@ size_t handle_transfer(const uint8_t *buffer, size_t length)
                     transfer_status = 0x02;
                     break;
                 }
-                auto result = swd::raw_transfer(ap, true, addr, 0);
+                uint32_t check_address = 0;
+                const bool checked = ap && swd::checkable_read(addr, check_address);
+                auto result = checked ? swd::read_checked(addr, check_address)
+                                      : swd::raw_transfer(ap, true, addr, 0);
                 if (result.error != ESP_OK) {
                     transfer_status = (result.ack == 0x2) ? 0x02 : 0x04;
                     break;
                 }
                 // For AP reads, need RDBUFF to get actual value
                 uint32_t read_val = result.value;
-                if (ap) {
+                if (ap && !checked) {
                     auto rdbuf = swd::read_dp(0x0C);
                     if (rdbuf.error != ESP_OK) {
                         transfer_status = (rdbuf.ack == 0x2) ? 0x02 : 0x04;
@@ -526,7 +538,32 @@ size_t handle_transfer(const uint8_t *buffer, size_t length)
         swd::TransferResult result{};
 
         if (read) {
-            if (ap) {
+            uint32_t check_address = 0;
+            if (ap && swd::checkable_read(addr, check_address)) {
+                if (post_read) {
+                    auto rdbuf = swd::read_dp(0x0C);
+                    if (rdbuf.error != ESP_OK) {
+                        post_read = false;
+                        transfer_status = (rdbuf.ack == 0x2) ? 0x02 : 0x04;
+                        break;
+                    }
+                    put_u32_le(response_offset, rdbuf.value);
+                    response_offset += 4;
+                    ++completed;
+                    post_read = false;
+                }
+                g_stat_ap_read++;
+                result = swd::read_checked(addr, check_address);
+                if (result.error != ESP_OK) {
+                    g_stat_fault++;
+                    transfer_status = (result.ack == 0x2) ? 0x02 : 0x04;
+                    break;
+                }
+                put_u32_le(response_offset, result.value);
+                response_offset += 4;
+                ++completed;
+                check_write = false;
+            } else if (ap) {
                 // AP Read — SWD pipeline: the SWD response contains data from
                 // the PREVIOUS AP read. First AP read returns stale data.
                 g_stat_ap_read++;
@@ -597,7 +634,13 @@ size_t handle_transfer(const uint8_t *buffer, size_t length)
             }
 
             if (ap) g_stat_ap_write++;
+            uint32_t check_address = 0;
+            const bool check = ap && addr == 0x0C && swd::checkable_memory(true, 1, check_address);
             result = swd::raw_transfer(ap, false, addr, value);
+            if (check && result.error == ESP_OK) {
+                uint32_t word = value;
+                result = swd::verify_memory(true, check_address, &word, 1);
+            }
             // Track SELECT writes and log important AP writes
             if (!ap && addr == 0x08) {
                 g_last_select = value;
@@ -641,14 +684,8 @@ size_t handle_transfer(const uint8_t *buffer, size_t length)
     g_response[1] = completed;
     g_response[2] = transfer_status;
 
-    // Auto-clear STICKYERR when FAULT detected to prevent cascading FAULTs
-    // on subsequent commands. The FAULT status is still reported to the host.
     if ((transfer_status == 0x04 || transfer_status == 0x02) && !swd::transfer_aborted()) {
-        auto abort_r = swd::write_abort(0x1E);
-        // Verify STICKYERR was cleared by reading CTRL/STAT
-        auto cs = swd::raw_transfer(false, true, 0x04, 0);  // DP Read CTRL/STAT
-        ESP_LOGW(kTag, "Xfer auto-clear: abort_ack=%d CTRL/STAT ack=%d val=0x%08lx",
-                 abort_r.ack, cs.ack, (unsigned long)cs.value);
+        swd::clear_sticky_errors();
     }
 
     return response_offset;
@@ -693,6 +730,9 @@ size_t handle_transfer_block(const uint8_t *buffer, size_t length)
     size_t response_offset = 4;
     uint16_t completed = 0;
     uint8_t transfer_status = 1;
+    uint32_t check_address = 0;
+    const bool check = ap && addr == 0x0C &&
+                       swd::checkable_memory(!read, transfer_count, check_address);
 
     for (uint16_t index = 0; index < transfer_count; ++index) {
         if (swd::transfer_aborted()) {
@@ -774,6 +814,28 @@ size_t handle_transfer_block(const uint8_t *buffer, size_t length)
         }
     }
 
+    const bool faulted = transfer_status == 0x04 && !swd::transfer_aborted();
+    const bool fits = 4U + 4U * transfer_count <= g_response.size() &&
+                      (read || 5U + 4U * transfer_count <= length);
+    if (check && fits && ((transfer_status == 1 && completed == transfer_count) || faulted)) {
+        static uint32_t words[swd::kMaxCheckWords];  // only used while holding the SWD lock
+        const uint8_t *data = read ? g_response.data() + 4 : buffer + 5;
+        std::memcpy(words, data, 4U * transfer_count);
+        const auto verified = faulted
+            ? swd::retry_memory(!read, check_address, words, transfer_count)
+            : swd::verify_memory(!read, check_address, words, transfer_count);
+        if (verified.error != ESP_OK) {
+            transfer_status = (verified.ack == 0x2) ? 0x02 : 0x04;
+        } else {
+            transfer_status = 1;
+            completed = transfer_count;
+            if (read) {
+                std::memcpy(g_response.data() + 4, words, 4U * transfer_count);
+                response_offset = 4U + 4U * transfer_count;
+            }
+        }
+    }
+
     g_response[1] = static_cast<uint8_t>(completed & 0xFF);
     g_response[2] = static_cast<uint8_t>((completed >> 8) & 0xFF);
     g_response[3] = transfer_status;
@@ -784,12 +846,8 @@ size_t handle_transfer_block(const uint8_t *buffer, size_t length)
         ESP_LOGD(kTag, "  read[0:1]=0x%08lx 0x%08lx done=%d", (unsigned long)r0, (unsigned long)r1, completed);
     }
 
-    // Auto-clear STICKYERR when FAULT detected to prevent cascading FAULTs
     if ((transfer_status == 0x04 || transfer_status == 0x02) && !swd::transfer_aborted()) {
-        auto abort_r = swd::write_abort(0x1E);
-        auto cs = swd::raw_transfer(false, true, 0x04, 0);  // DP Read CTRL/STAT
-        ESP_LOGW(kTag, "Blk auto-clear: abort_ack=%d CTRL/STAT ack=%d val=0x%08lx",
-                 abort_r.ack, cs.ack, (unsigned long)cs.value);
+        swd::clear_sticky_errors();
     }
 
     return response_offset;

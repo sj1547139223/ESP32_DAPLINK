@@ -132,16 +132,18 @@ esp_err_t setup(const flm_parser::ParsedFlm &flm, uint32_t ram_base, uint32_t ra
     // Calculate RAM layout
     layout.ram_base = ram_base;
     layout.ram_size = ram_size;
+    layout.code_base = flm.code_base;
     layout.code_addr = ram_base;
     layout.code_size = flm.code_size;
+    layout.static_base = layout.code_addr + flm.static_base;
 
     // BKPT instruction right after code (aligned to 4)
     layout.bkpt_addr = (ram_base + flm.code_size + 3) & ~3U;
-    // Stack after BKPT (grows down, so stack_ptr is end of stack area)
-    uint32_t stack_base = layout.bkpt_addr + 4;
-    layout.stack_ptr = stack_base + flm.stack_size;
-    // Data buffer after stack
-    layout.buf_addr = layout.stack_ptr;
+    // Stack after BKPT (8-byte AAPCS aligned)
+    uint32_t stack_base = (layout.bkpt_addr + 8 + 7) & ~7U;
+    layout.stack_ptr = (stack_base + flm.stack_size) & ~7U;
+    // Data buffer after stack (16-byte aligned)
+    layout.buf_addr = (layout.stack_ptr + 15) & ~15U;
     uint32_t buf_end = ram_base + ram_size;
     if (layout.buf_addr >= buf_end) {
         ESP_LOGE(kTag, "Insufficient RAM: need %lu, have %lu",
@@ -185,18 +187,19 @@ esp_err_t call_function(const RamLayout &layout, uint32_t func_addr,
     // Ensure halted
     ESP_RETURN_ON_ERROR(halt_core(), kTag, "pre-call halt failed");
 
-    // The function address from FLM is relative to code_base (usually 0).
-    // Adjust to the actual RAM load address. Set Thumb bit.
-    uint32_t actual_pc = (func_addr - 0 /* code_base in FLM is 0 */) + layout.code_addr;
+    // The function address from FLM is relative to code_base (strip Thumb bit before offset math).
+    uint32_t actual_pc = ((func_addr & ~1U) - layout.code_base) + layout.code_addr;
     actual_pc |= 1;  // Thumb mode
 
     uint32_t lr = layout.bkpt_addr | 1;  // Return to BKPT
 
-    // Set registers
+    // Mask interrupts (PRIMASK = 1) and set RWPI StaticBase (R9) + AAPCS call registers
+    ESP_RETURN_ON_ERROR(write_core_reg(20, 0x00000001), kTag, "PRIMASK write failed");
     ESP_RETURN_ON_ERROR(write_core_reg(0, r0), kTag, "R0 write failed");
     ESP_RETURN_ON_ERROR(write_core_reg(1, r1), kTag, "R1 write failed");
     ESP_RETURN_ON_ERROR(write_core_reg(2, r2), kTag, "R2 write failed");
     ESP_RETURN_ON_ERROR(write_core_reg(3, r3), kTag, "R3 write failed");
+    ESP_RETURN_ON_ERROR(write_core_reg(9, layout.static_base), kTag, "R9 StaticBase write failed");
     ESP_RETURN_ON_ERROR(write_core_reg(13, layout.stack_ptr), kTag, "SP write failed");
     ESP_RETURN_ON_ERROR(write_core_reg(14, lr), kTag, "LR write failed");
     ESP_RETURN_ON_ERROR(write_core_reg(15, actual_pc), kTag, "PC write failed");

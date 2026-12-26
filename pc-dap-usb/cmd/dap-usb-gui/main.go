@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -39,9 +40,13 @@ type guiApp struct {
 	token    string
 	store    *ProfileStore
 	runner   *BridgeRunner
+	flash    *FlashService
 
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}
+
+	uiClients  atomic.Int32
+	closeGrace time.Duration
 }
 
 func newRandomToken() string {
@@ -56,6 +61,31 @@ func (a *guiApp) requestShutdown() {
 	a.shutdownOnce.Do(func() {
 		close(a.shutdownCh)
 	})
+}
+
+// exitWhenWindowGone quits once no UI page has reconnected within the grace
+// period (a reload reconnects well inside it). A running flash job finishes
+// first so the target is never left half written.
+func (a *guiApp) exitWhenWindowGone() {
+	grace := a.closeGrace
+	if grace <= 0 {
+		grace = 3 * time.Second
+	}
+	for {
+		select {
+		case <-a.shutdownCh:
+			return
+		case <-time.After(grace):
+		}
+		if a.uiClients.Load() > 0 {
+			return
+		}
+		if a.flash != nil && a.flash.isBusy() {
+			continue
+		}
+		a.requestShutdown()
+		return
+	}
 }
 
 func (a *guiApp) validHost(r *http.Request) bool {
@@ -176,12 +206,17 @@ func (a *guiApp) handler() http.Handler {
 			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
+		var flashSnap any
+		if a.flash != nil {
+			flashSnap = a.flash.BootstrapSnapshot()
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":       true,
 			"presets":  BuiltinPresets(),
 			"profiles": a.store.Snapshot(),
 			"status":   a.runner.Status(),
 			"logs":     a.runner.Logs(),
+			"flash":    flashSnap,
 		})
 	}))
 
@@ -201,6 +236,8 @@ func (a *guiApp) handler() http.Handler {
 
 		ch, st, _ := a.runner.Subscribe()
 		defer a.runner.Unsubscribe(ch)
+		a.uiClients.Add(1)
+		defer a.uiClients.Add(-1)
 
 		sendEv := func(ev SSEEvent) bool {
 			data, err := json.Marshal(ev)
@@ -590,6 +627,17 @@ func (a *guiApp) handler() http.Handler {
 		}
 	}))
 
+	// Edge hands new app windows to an already running process of the same
+	// profile, so the launched process exiting cannot tell that a window closed.
+	mux.HandleFunc("/api/window-closed", requireAPI(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		go a.exitWhenWindowGone()
+	}))
+
 	mux.HandleFunc("/api/shutdown", requireAPI(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -598,6 +646,10 @@ func (a *guiApp) handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		go a.requestShutdown()
 	}))
+
+	if a.flash != nil {
+		registerFlashRoutes(mux, requireAPI, a.flash)
+	}
 
 	return mux
 }
@@ -685,11 +737,19 @@ func main() {
 		bin = FindSiblingBridgeBinary()
 	}
 
+	runner := NewBridgeRunner(bin)
+	flashSvc, err := NewFlashService(store, runner, "")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "init flash service failed: %v\n", err)
+		os.Exit(1)
+	}
+
 	app := &guiApp{
 		hostAddr:   ln.Addr().String(),
 		token:      newRandomToken(),
 		store:      store,
-		runner:     NewBridgeRunner(bin),
+		runner:     runner,
+		flash:      flashSvc,
 		shutdownCh: make(chan struct{}),
 	}
 
@@ -710,10 +770,10 @@ func main() {
 			go func() {
 				started := time.Now()
 				_ = edgeCmd.Wait()
-				// If Edge exited immediately (handed off to an already-running app profile),
-				// keep backend alive until user clicks "退出" or sends Ctrl+C.
+				// An immediate exit means Edge handed the window to a running process;
+				// the page then reports its own close.
 				if time.Since(started) > 2*time.Second {
-					app.requestShutdown()
+					app.exitWhenWindowGone()
 				}
 			}()
 		}
