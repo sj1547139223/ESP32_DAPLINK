@@ -196,8 +196,24 @@ type ProtectionStatus struct {
 
 // ReadProtection queries the target MCU's Option-Byte controller registers safely (even when RDP Level 1 is active!).
 func ReadProtection(ctx context.Context, swd *dap.Client, chip dap.TargetChipInfo) (*ProtectionStatus, error) {
+	return ReadProtectionWithProfiles(ctx, swd, chip, "")
+}
+
+// ReadProtectionWithProfiles queries the target MCU's protection state, checking external JSON profiles
+// in profileDir when a matching profile overrides built-in logic or when the chip has no built-in driver.
+func ReadProtectionWithProfiles(ctx context.Context, swd *dap.Client, chip dap.TargetChipInfo, profileDir string) (*ProtectionStatus, error) {
 	_ = swd.Halt(ctx)
 	swd.ClearStickyErrors(ctx)
+
+	var matchedProf *ProtectionProfile
+	if strings.TrimSpace(profileDir) != "" {
+		if profs, perr := LoadProtectionProfiles(profileDir); perr == nil && len(profs) > 0 {
+			matchedProf = MatchProtectionProfile(profs, chip)
+		}
+	}
+	if matchedProf != nil && (matchedProf.OverrideBuiltin || chip.OBKind == dap.OBKindNone || chip.OBKind == dap.OBKindAGM32) {
+		return ReadProtectionWithProfile(ctx, swd, chip, *matchedProf)
+	}
 
 	switch chip.OBKind {
 	case dap.OBKindSTM32F1:
@@ -220,13 +236,27 @@ func ReadProtection(ctx context.Context, swd *dap.Client, chip dap.TargetChipInf
 		return readProtCW32(ctx, swd, chip)
 	case dap.OBKindNRF52:
 		return readProtNRF52(ctx, swd)
+	case dap.OBKindAT32:
+		return readProtAT32(ctx, swd, chip)
+	case dap.OBKindN32:
+		return readProtN32(ctx, swd, chip)
+	case dap.OBKindHK32:
+		return readProtHK32(ctx, swd, chip)
+	case dap.OBKindMM32:
+		return readProtMM32(ctx, swd, chip)
+	case dap.OBKindHC32M4:
+		return readProtHC32M4(ctx, swd, chip)
+	case dap.OBKindHC32M0:
+		return readProtHC32M0(ctx, swd, chip)
+	case dap.OBKindAGM32:
+		return readProtAGM32(ctx, swd, chip)
 	default:
 		return &ProtectionStatus{
 			Supported:  false,
-			Controller: "通用 ARM 芯片（支持拉取对应 *_OPT.FLM / *_OB.FLM 选项字节算法进行配置）",
+			Controller: "通用 ARM 芯片（支持拉取 *_OPT.FLM 或在 protections/ 目录添加 JSON 保护配置）",
 			WRPStyle:   "flm",
-			RDPText:    "需通过芯片专用选项字节算法读取",
-			WRPText:    "需通过芯片专用选项字节算法读取",
+			RDPText:    "需通过芯片专用选项字节算法或 JSON 保护配置读取",
+			WRPText:    "需通过芯片专用选项字节算法或 JSON 保护配置读取",
 		}, nil
 	}
 }
@@ -242,6 +272,20 @@ func ApplyProtection(
 	chip dap.TargetChipInfo,
 	patch ProtectionPatch,
 	optFLM *flashalgo.ParsedFLM,
+) (*ProtectionStatus, error) {
+	return ApplyProtectionWithProfiles(ctx, swd, chip, patch, optFLM, nil, "")
+}
+
+// ApplyProtectionWithProfiles modifies Read/Write Protection using built-in verified drivers,
+// an explicit *_OPT.FLM payload, or a matched external JSON protection profile from profileDir.
+func ApplyProtectionWithProfiles(
+	ctx context.Context,
+	swd *dap.Client,
+	chip dap.TargetChipInfo,
+	patch ProtectionPatch,
+	optFLM *flashalgo.ParsedFLM,
+	store *flashalgo.AlgoStore,
+	profileDir string,
 ) (*ProtectionStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -261,6 +305,15 @@ func ApplyProtection(
 
 	_ = swd.ResetHalt(ctx)
 	swd.ClearStickyErrors(ctx)
+
+	if strings.TrimSpace(profileDir) != "" {
+		if profs, perr := LoadProtectionProfiles(profileDir); perr == nil && len(profs) > 0 {
+			if matched := MatchProtectionProfile(profs, chip); matched != nil &&
+				(matched.OverrideBuiltin || chip.OBKind == dap.OBKindNone || chip.OBKind == dap.OBKindAGM32) {
+				return ApplyProtectionWithProfile(ctx, swd, chip, patch, *matched, store)
+			}
+		}
+	}
 
 	switch chip.OBKind {
 	case dap.OBKindSTM32F1:
@@ -303,18 +356,47 @@ func ApplyProtection(
 		if err := applyProtNRF52(ctx, swd, patch); err != nil {
 			return nil, err
 		}
+	case dap.OBKindAT32:
+		if err := applyProtAT32(ctx, swd, chip, patch); err != nil {
+			return nil, err
+		}
+	case dap.OBKindN32:
+		if err := applyProtN32(ctx, swd, chip, patch); err != nil {
+			return nil, err
+		}
+	case dap.OBKindHK32:
+		if err := applyProtHK32(ctx, swd, chip, patch); err != nil {
+			return nil, err
+		}
+	case dap.OBKindMM32:
+		if err := applyProtMM32(ctx, swd, chip, patch); err != nil {
+			return nil, err
+		}
+	case dap.OBKindHC32M4:
+		if err := applyProtHC32M4(ctx, swd, chip, patch); err != nil {
+			return nil, err
+		}
+	case dap.OBKindHC32M0:
+		if err := applyProtHC32M0(ctx, swd, chip, patch); err != nil {
+			return nil, err
+		}
+	case dap.OBKindAGM32:
+		if err := applyProtAGM32(ctx, swd, chip, patch); err != nil {
+			return nil, err
+		}
 	default:
-		return nil, fmt.Errorf("芯片 %s 未内置直接寄存器级选项字节驱动，请拉取该芯片的 *_OPT.FLM / *_OB.FLM 选项字节算法进行设置", chip.Name)
+		return nil, fmt.Errorf("芯片 %s 未内置直接寄存器级选项字节驱动，请拉取该芯片的 *_OPT.FLM / *_OB.FLM 选项字节算法或在 protections/ 目录添加 JSON 保护配置", chip.Name)
 	}
 
 	// Re-connect SWD after Option-Byte reload / system reset and read back live status!
-	if chip.OBKind != dap.OBKindCW32 || patch.RDP != RDPModeKeep {
+	noResetWRP := (chip.OBKind == dap.OBKindCW32 || chip.OBKind == dap.OBKindHC32M0 || chip.OBKind == dap.OBKindHC32M4) && patch.RDP == RDPModeKeep
+	if !noResetWRP {
 		time.Sleep(60 * time.Millisecond)
 		_, _ = swd.ConnectSWD(ctx, 1_000_000)
 	}
 	st, err := ReadProtection(ctx, swd, chip)
 	if err != nil {
-		// On some STM32F1 parts, transitioning RDP Level 0 <-> Level 1 requires a cold power-on reset (POR)
+		// On some STM32F1/AT32/N32/MM32 parts, transitioning RDP Level 0 <-> Level 1 requires a cold power-on reset (POR)
 		return &ProtectionStatus{
 			Supported:  false,
 			Controller: string(chip.OBKind),
@@ -327,7 +409,10 @@ func ApplyProtection(
 	if chip.OBKind == dap.OBKindNRF52 && patch.RDP == RDPModeLevel1 {
 		st.Notice = strings.TrimSpace(st.Notice + " 请给目标板断电重新上电（或拉复位引脚）使读保护生效。")
 	}
-	if (chip.OBKind == dap.OBKindSTM32F1 || chip.OBKind == dap.OBKindSTM32L0) && (patch.RDP == RDPModeLevel0 || patch.RDP == RDPModeLevel1) {
+	if (chip.OBKind == dap.OBKindSTM32F1 || chip.OBKind == dap.OBKindSTM32L0 ||
+		chip.OBKind == dap.OBKindAT32 || chip.OBKind == dap.OBKindN32 ||
+		chip.OBKind == dap.OBKindMM32 || chip.OBKind == dap.OBKindHK32) &&
+		(patch.RDP == RDPModeLevel0 || patch.RDP == RDPModeLevel1) {
 		st.Notice = strings.TrimSpace(st.Notice + " 修改读保护级别后请给目标板断电重新上电一次使其彻底生效。")
 	}
 	return st, nil

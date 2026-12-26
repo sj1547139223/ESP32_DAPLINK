@@ -543,6 +543,84 @@ func TestIdentifyTargetExtendedProtectionFamilies(t *testing.T) {
 			},
 			wantOB: OBKindCW32, wantFam: "CW32L0", wantSize: 64,
 		},
+		{
+			name: "AT32F435_DBG",
+			setup: func(m *mockTarget) {
+				m.writeWord(RegCPUID, 0x410FC241, CSWSize32)
+				m.writeWord(0xE0042000, 0x70084540, CSWSize32)
+				m.writeWord(0x1FFFF7E0, 1024, CSWSize16)
+			},
+			wantOB: OBKindAT32, wantFam: "AT32F435", wantSize: 1024,
+		},
+		{
+			name: "AT32F421_DBG",
+			setup: func(m *mockTarget) {
+				m.writeWord(RegCPUID, 0x410FC241, CSWSize32)
+				m.writeWord(0xE0042000, 0x500201C0, CSWSize32)
+				m.writeWord(0x1FFFF7E0, 64, CSWSize16)
+			},
+			wantOB: OBKindAT32, wantFam: "AT32F421", wantSize: 64,
+		},
+		{
+			name: "AT32F423_DBG",
+			setup: func(m *mockTarget) {
+				m.writeWord(RegCPUID, 0x410FC241, CSWSize32)
+				m.writeWord(0xE0042000, 0x700A324C, CSWSize32)
+				m.writeWord(0x1FFFF7E0, 256, CSWSize16)
+			},
+			wantOB: OBKindAT32, wantFam: "AT32F423", wantSize: 256,
+		},
+		{
+			name: "N32G455_DBG",
+			setup: func(m *mockTarget) {
+				m.writeWord(RegCPUID, 0x410FC241, CSWSize32)
+				// N32G455: SRAM=144KB (nibble 7), DevNum=0x455 (hi=0x45, lo=0x5), Flash=512KB (8*64KB)
+				m.writeWord(0xE0042000, 0x70584501, CSWSize32)
+			},
+			wantOB: OBKindN32, wantFam: "N32G45x", wantSize: 512,
+		},
+		{
+			name: "N32G430_DBG",
+			setup: func(m *mockTarget) {
+				m.writeWord(RegCPUID, 0x410FC241, CSWSize32)
+				// N32G430: SRAM=16KB (0), DevNum=0x430 (hi=0x43, lo=0x0), Flash=64KB (1*64KB)
+				m.writeWord(0xE0042000, 0x00014301, CSWSize32)
+			},
+			wantOB: OBKindN32, wantFam: "N32G430", wantSize: 64,
+		},
+		{
+			name: "MM32F3270_DBG",
+			setup: func(m *mockTarget) {
+				m.writeWord(RegCPUID, 0x412FC231, CSWSize32)
+				m.writeWord(0x40007080, 0xCC9AA0E7, CSWSize32)
+			},
+			wantOB: OBKindMM32, wantFam: "MM32F3270", wantSize: 512,
+		},
+		{
+			name: "MM32SPIN05_DBG",
+			setup: func(m *mockTarget) {
+				m.writeWord(RegCPUID, 0x410CC200, CSWSize32)
+				m.writeWord(0x40013400, 0xCC4460B1, CSWSize32)
+			},
+			wantOB: OBKindMM32, wantFam: "MM32SPIN", wantSize: 32,
+		},
+		{
+			name: "HC32L110_FlashSize",
+			setup: func(m *mockTarget) {
+				m.writeWord(RegCPUID, 0x410CC601, CSWSize32)
+				m.writeWord(0x00100C70, 32768, CSWSize32)
+				m.writeWord(0x40020020, 0x00000000, CSWSize32)
+			},
+			wantOB: OBKindHC32M0, wantFam: "HC32L110", wantSize: 32,
+		},
+		{
+			name: "AGM32PF100_DBG",
+			setup: func(m *mockTarget) {
+				m.writeWord(RegCPUID, 0x410FC241, CSWSize32)
+				m.writeWord(0xE0042000, 0x10000601, CSWSize32)
+			},
+			wantOB: OBKindAGM32, wantFam: "AGM32PF", wantSize: 0,
+		},
 	}
 
 	for _, tc := range cases {

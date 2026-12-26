@@ -120,6 +120,43 @@ func CuratedChipCatalog() []ChipPreset {
 		{ID: "CW32L012", Name: "CW32L012F8 (64KB / 8KB RAM)", Vendor: "WHXY (武汉芯源)", Series: "CW32L0", Core: "Cortex-M0+", FlashBase: 0x00000000, FlashSizeKB: 64, RAMBase: 0x20000000, RAMSize: 8 * 1024, OBKind: "cw32", HasBuiltinDirect: false, AlgoKeywords: []string{"FlashCW32L012", "CW32L012"}, PackID: "WHXY.CW32L012_DFP", strictAlgo: true},
 		{ID: "CW32F030", Name: "CW32F030C8 (64KB / 8KB RAM)", Vendor: "WHXY (武汉芯源)", Series: "CW32F0", Core: "Cortex-M0+", FlashBase: 0x00000000, FlashSizeKB: 64, RAMBase: 0x20000000, RAMSize: 8 * 1024, OBKind: "cw32", HasBuiltinDirect: false, AlgoKeywords: []string{"FlashCW32F030", "CW32F030"}, PackID: "WHXY.CW32F030_DFP", strictAlgo: true},
 
+		// --- Nationstech / NSING N32 (32-bit word Option-Byte driver OBKindN32 + official HTTPS CMSIS-Packs!) ---
+		{ID: "N32G455RE", Name: "N32G455 / N32G457 / N32G452 (256-512KB)", Vendor: "Nationstech / NSING (国民技术)", Series: "N32G45x", Core: "Cortex-M4", FlashBase: 0x08000000, FlashSizeKB: 512, RAMBase: 0x20000000, RAMSize: 144 * 1024, OBKind: "n32", HasBuiltinDirect: false, AlgoKeywords: []string{"N32G45x", "N32G45"}, PackID: "NSING.N32G45x_DFP", PullFilter: "N32G45x"},
+		{ID: "N32G435CB", Name: "N32G435 / N32G432 (128KB)", Vendor: "Nationstech / NSING (国民技术)", Series: "N32G43x", Core: "Cortex-M4", FlashBase: 0x08000000, FlashSizeKB: 128, RAMBase: 0x20000000, RAMSize: 32 * 1024, OBKind: "n32", HasBuiltinDirect: false, AlgoKeywords: []string{"N32G43x", "N32G43"}, PackID: "NSING.N32G43x_DFP", PullFilter: "N32G43x"},
+		{ID: "N32G430C8", Name: "N32G430C8 / K8 (64KB)", Vendor: "Nationstech / NSING (国民技术)", Series: "N32G430", Core: "Cortex-M4", FlashBase: 0x08000000, FlashSizeKB: 64, RAMBase: 0x20000000, RAMSize: 16 * 1024, OBKind: "n32", HasBuiltinDirect: false, AlgoKeywords: []string{"N32G430"}, PackID: "NSING.N32G430_DFP", PullFilter: "N32G430"},
+		{ID: "N32L406CB", Name: "N32L406 / N32L403 (128KB)", Vendor: "Nationstech / NSING (国民技术)", Series: "N32L40x", Core: "Cortex-M4", FlashBase: 0x08000000, FlashSizeKB: 128, RAMBase: 0x20000000, RAMSize: 24 * 1024, OBKind: "n32", HasBuiltinDirect: false, AlgoKeywords: []string{"N32L40x", "N32L40"}, PackID: "NSING.N32L40x_DFP", PullFilter: "N32L40x"},
+		{ID: "N32G031C8", Name: "N32G031 / N32G030 / N32G003 (32-64KB)", Vendor: "Nationstech / NSING (国民技术)", Series: "N32G031", Core: "Cortex-M0", FlashBase: 0x08000000, FlashSizeKB: 64, RAMBase: 0x20000000, RAMSize: 8 * 1024, OBKind: "n32", HasBuiltinDirect: false, AlgoKeywords: []string{"N32G031x", "N32G003x", "N32G031"}, PackID: "NSING.N32G031_DFP", PullFilter: "N32G031"},
+
+		// --- HDSC / XHSC HC32 (Flash starts at 0x00000000; official HTTPS Packs + native EFM/M0P_FLASH WRP drivers!) ---
+		{ID: "HC32F460JE", Name: "HC32F460JE / PE / KE (256-512KB)", Vendor: "HDSC / XHSC (小华/华大)", Series: "HC32F460", Core: "Cortex-M4", FlashBase: 0x00000000, FlashSizeKB: 512, RAMBase: 0x1FFF8000, RAMSize: 192 * 1024, OBKind: "hc32m4", HasBuiltinDirect: false, AlgoKeywords: []string{"HC32F460_512K", "HC32F460_256K", "HC32F460"}, PackID: "HDSC.HC32F460", PullFilter: "HC32F460_512K,HC32F460_256K"},
+		{ID: "HC32F4A0PI", Name: "HC32F4A0PI / ZI / TI (1-2MB)", Vendor: "HDSC / XHSC (小华/华大)", Series: "HC32F4A0", Core: "Cortex-M4", FlashBase: 0x00000000, FlashSizeKB: 2048, RAMBase: 0x1FFE0000, RAMSize: 256 * 1024, OBKind: "hc32m4", HasBuiltinDirect: false, AlgoKeywords: []string{"HC32F4A0_2M", "HC32F4A0_1M", "HC32F4A0"}, PackID: "HDSC.HC32F4A0", PullFilter: "HC32F4A0_2M,HC32F4A0_1M"},
+		{ID: "HC32L136K8", Name: "HC32L136 / HC32L130 (64KB)", Vendor: "HDSC / XHSC (小华/华大)", Series: "HC32L136", Core: "Cortex-M0+", FlashBase: 0x00000000, FlashSizeKB: 64, RAMBase: 0x20000000, RAMSize: 8 * 1024, OBKind: "hc32m0", HasBuiltinDirect: false, AlgoKeywords: []string{"FlashHC32L136", "HC32L136"}, PackID: "HDSC.HC32L136", PullFilter: "HC32L136"},
+		{ID: "HC32L196PC", Name: "HC32L196 / HC32L190 (256KB)", Vendor: "HDSC / XHSC (小华/华大)", Series: "HC32L19X", Core: "Cortex-M0+", FlashBase: 0x00000000, FlashSizeKB: 256, RAMBase: 0x20000000, RAMSize: 32 * 1024, OBKind: "hc32m0", HasBuiltinDirect: false, AlgoKeywords: []string{"FlashHC32L19X", "HC32L19X"}, PackID: "HDSC.HC32L19X", PullFilter: "HC32L19X"},
+		{ID: "HC32F030J8", Name: "HC32F030 / HC32F005 / HC32F003 (32-64KB)", Vendor: "HDSC / XHSC (小华/华大)", Series: "HC32F030", Core: "Cortex-M0+", FlashBase: 0x00000000, FlashSizeKB: 64, RAMBase: 0x20000000, RAMSize: 8 * 1024, OBKind: "hc32m0", HasBuiltinDirect: false, AlgoKeywords: []string{"FlashHC32F030", "HC32F030", "HC32F005"}, PackID: "HDSC.HC32F030", PullFilter: "HC32F030"},
+
+		// --- MindMotion MM32 (native OBKindMM32 + official HTTPS CMSIS-Packs!) ---
+		{ID: "MM32F103CB", Name: "MM32F103C8 / CB (64-128KB)", Vendor: "MindMotion (灵动微电子)", Series: "MM32F103", Core: "Cortex-M3", FlashBase: 0x08000000, FlashSizeKB: 128, RAMBase: 0x20000000, RAMSize: 20 * 1024, OBKind: "mm32", HasBuiltinDirect: false, AlgoKeywords: []string{"MM32F103x_128", "MM32F103x_64", "MM32F103"}, PackID: "MindMotion.MM32F103x8xB_DFP", PullFilter: "MM32F103"},
+		{ID: "MM32F031C6", Name: "MM32F031 / MM32L073 (32-128KB)", Vendor: "MindMotion (灵动微电子)", Series: "MM32F031", Core: "Cortex-M0", FlashBase: 0x08000000, FlashSizeKB: 64, RAMBase: 0x20000000, RAMSize: 8 * 1024, OBKind: "mm32", HasBuiltinDirect: false, AlgoKeywords: []string{"MM32F031x_64", "MM32F031x_32", "MM32F031"}, PackID: "MindMotion.MM32F031_DFP", PullFilter: "MM32F031"},
+		{ID: "MM32F3277G", Name: "MM32F3270 / F3277 / F3273 (256-512KB)", Vendor: "MindMotion (灵动微电子)", Series: "MM32F3270", Core: "Cortex-M3", FlashBase: 0x08000000, FlashSizeKB: 512, RAMBase: 0x20000000, RAMSize: 128 * 1024, OBKind: "mm32", HasBuiltinDirect: false, AlgoKeywords: []string{"MM32F3270_512", "MM32F3270_256", "MM32F3270"}, PackID: "MindMotion.MM32F3270_DFP", PullFilter: "MM32F3270"},
+		{ID: "MM32F0144C", Name: "MM32F0140 / F0144 (32-64KB)", Vendor: "MindMotion (灵动微电子)", Series: "MM32F0140", Core: "Cortex-M0", FlashBase: 0x08000000, FlashSizeKB: 64, RAMBase: 0x20000000, RAMSize: 8 * 1024, OBKind: "mm32", HasBuiltinDirect: false, AlgoKeywords: []string{"MM32F0140_64", "MM32F0140_32", "MM32F0140"}, PackID: "MindMotion.MM32F0140_DFP", PullFilter: "MM32F0140"},
+		{ID: "MM32SPIN05", Name: "MM32SPIN05 / SPIN06 / SPIN27 (32-128KB)", Vendor: "MindMotion (灵动微电子)", Series: "MM32SPIN", Core: "Cortex-M0", FlashBase: 0x08000000, FlashSizeKB: 64, RAMBase: 0x20000000, RAMSize: 8 * 1024, OBKind: "mm32", HasBuiltinDirect: false, AlgoKeywords: []string{"MM32SPIN06", "MM32SPIN05", "MM32SPIN"}, PackID: "MindMotion.MM32SPIN0x_DFP", PullFilter: "MM32SPIN"},
+
+		// --- HKMicrochip HK32 (native OBKindHK32 supporting HK32F030M per-byte OPTER + HK32F030/F103!) ---
+		{ID: "HK32F030MF4P6", Name: "HK32F030M (16KB / 2KB RAM)", Vendor: "HKMicrochip (航顺)", Series: "HK32F030M", Core: "Cortex-M0", FlashBase: 0x08000000, FlashSizeKB: 16, RAMBase: 0x20000000, RAMSize: 2 * 1024, OBKind: "hk32", HasBuiltinDirect: false, AlgoKeywords: []string{"HK32F030M", "HK32F030"}, PackID: "HKMicrochip.HK32F030Mxx_DFP", strictAlgo: true},
+		{ID: "HK32F030C8", Name: "HK32F030C8 / F030K6 (32-64KB)", Vendor: "HKMicrochip (航顺)", Series: "HK32F030", Core: "Cortex-M0", FlashBase: 0x08000000, FlashSizeKB: 64, RAMBase: 0x20000000, RAMSize: 10 * 1024, OBKind: "hk32", HasBuiltinDirect: true, AlgoKeywords: []string{"HK32F030", "STM32F0xx_64"}, PackID: "Keil.STM32F0xx_DFP", PullFilter: "STM32F0xx_64"},
+		{ID: "HK32F103C8", Name: "HK32F103C8 / CB / VE (64-512KB)", Vendor: "HKMicrochip (航顺)", Series: "HK32F103", Core: "Cortex-M3", FlashBase: 0x08000000, FlashSizeKB: 128, RAMBase: 0x20000000, RAMSize: 20 * 1024, OBKind: "hk32", HasBuiltinDirect: true, AlgoKeywords: []string{"HK32F103", "HK32F10x", "STM32F10x_128"}, PackID: "Keil.STM32F1xx_DFP", PullFilter: "STM32F10x_128"},
+
+		// --- Artery AT32 (native OBKindAT32 covering F403A/F407/F413/F415/F421/F423/F425/F435/F437/WB415!) ---
+		{ID: "AT32F403ARGT7", Name: "AT32F403A / AT32F407 (256KB-1MB)", Vendor: "Artery (雅特力)", Series: "AT32F403A", Core: "Cortex-M4", FlashBase: 0x08000000, FlashSizeKB: 1024, RAMBase: 0x20000000, RAMSize: 96 * 1024, OBKind: "at32", HasBuiltinDirect: true, AlgoKeywords: []string{"AT32F403A", "AT32F407", "AT32F403"}, PackID: "ArteryTek.AT32F403A_407_DFP", strictAlgo: true},
+		{ID: "AT32F413CBT7", Name: "AT32F413 / AT32F415 / WB415 (128-256KB)", Vendor: "Artery (雅特力)", Series: "AT32F413", Core: "Cortex-M4", FlashBase: 0x08000000, FlashSizeKB: 256, RAMBase: 0x20000000, RAMSize: 32 * 1024, OBKind: "at32", HasBuiltinDirect: true, AlgoKeywords: []string{"AT32F413", "AT32F415", "AT32WB415"}, PackID: "ArteryTek.AT32F413_DFP", strictAlgo: true},
+		{ID: "AT32F421C8T7", Name: "AT32F421 / AT32F425 (32-64KB)", Vendor: "Artery (雅特力)", Series: "AT32F421", Core: "Cortex-M4", FlashBase: 0x08000000, FlashSizeKB: 64, RAMBase: 0x20000000, RAMSize: 16 * 1024, OBKind: "at32", HasBuiltinDirect: false, AlgoKeywords: []string{"AT32F421", "AT32F425"}, PackID: "ArteryTek.AT32F421_DFP", strictAlgo: true},
+		{ID: "AT32F423RCT7", Name: "AT32F423 (64-256KB)", Vendor: "Artery (雅特力)", Series: "AT32F423", Core: "Cortex-M4", FlashBase: 0x08000000, FlashSizeKB: 256, RAMBase: 0x20000000, RAMSize: 48 * 1024, OBKind: "at32", HasBuiltinDirect: false, AlgoKeywords: []string{"AT32F423"}, PackID: "ArteryTek.AT32F423_DFP", strictAlgo: true},
+		{ID: "AT32F435ZMT7", Name: "AT32F435 / AT32F437 (256KB-4MB)", Vendor: "Artery (雅特力)", Series: "AT32F435", Core: "Cortex-M4", FlashBase: 0x08000000, FlashSizeKB: 1024, RAMBase: 0x20000000, RAMSize: 128 * 1024, OBKind: "at32", HasBuiltinDirect: false, AlgoKeywords: []string{"AT32F435", "AT32F437", "AT32F43x"}, PackID: "ArteryTek.AT32F435_437_DFP", strictAlgo: true},
+
+		// --- AGM Micro (ARM Cortex-M4F AGM32PF100/PF200 + RISC-V/FPGA AG32VF awareness) ---
+		{ID: "AGM32PF100", Name: "AGM32PF100 / AGM32PF200 (Cortex-M4F, 512KB)", Vendor: "AGM Micro (遨格芯)", Series: "AGM32PF", Core: "Cortex-M4", FlashBase: 0x08000000, FlashSizeKB: 512, RAMBase: 0x20000000, RAMSize: 64 * 1024, OBKind: "agm32", HasBuiltinDirect: false, AlgoKeywords: []string{"AGM32PF100", "AGM32PF200", "AGM32"}, strictAlgo: true},
+		{ID: "AG32VF407", Name: "AG32VF407 / AG32VF303 (RISC-V + FPGA · 需专用工具/自定义配置)", Vendor: "AGM Micro (遨格芯)", Series: "AG32VF", Core: "RISC-V + FPGA", FlashBase: 0x80000000, FlashSizeKB: 1024, RAMBase: 0x20000000, RAMSize: 128 * 1024, OBKind: "agm32", HasBuiltinDirect: false, AlgoKeywords: []string{"AG32VF407", "AG32VF303", "AG32VF"}, strictAlgo: true},
+
 		// --- Nordic nRF52 (FLM required -> auto-pull from Nordic pack!) ---
 		{ID: "nRF52832", Name: "nRF52832 / nRF52840 (512KB-1MB)", Vendor: "NordicSemiconductor", Series: "nRF52", Core: "Cortex-M4", FlashBase: 0x00000000, FlashSizeKB: 512, RAMBase: 0x20000000, RAMSize: 64 * 1024, OBKind: "nrf52", HasBuiltinDirect: false, AlgoKeywords: []string{"nrf52xxx", "nrf52"}, PackID: "NordicSemiconductor.nRF_DeviceFamilyPack", PullFilter: "nrf52xxx"},
 
@@ -129,8 +166,8 @@ func CuratedChipCatalog() []ChipPreset {
 }
 
 var (
-	reMCUFamilySub = regexp.MustCompile(`^(stm32|gd32|apm32|ch32|py32|at32|mm32|cw32)([a-z][0-9][0-9a-z][0-9])([a-z0-9]*)`)
-	reOtherMCUSub  = regexp.MustCompile(`^(nrf[0-9]{5}|lpc[0-9]{4})`)
+	reMCUFamilySub = regexp.MustCompile(`^(stm32|gd32|apm32|ch32|py32|at32|mm32|cw32|n32|hc32|hk32)([a-z][0-9][0-9a-z][0-9])([a-z0-9]*)`)
+	reOtherMCUSub  = regexp.MustCompile(`^(nrf[0-9]{5}|lpc[0-9]{4}|mm32spin[0-9]{2,4}|at32wb[0-9]{3}|agm32pf[0-9]{3}|ag32vf[0-9]{3})`)
 	reTokenSplit   = regexp.MustCompile(`[^a-z0-9]+`)
 )
 
@@ -140,8 +177,12 @@ func parseChipSubfamilyAndKB(part string) (vendorPfx, subKey string, flashKB uin
 		vendorPfx = m[1]
 		subKey = m[1] + m[2]
 		tail := m[3]
-		// Standard ST/GD/APM/CH pin+density suffix after subfamily (e.g. "vet6" -> pin='v', density='e'=512KB)
-		if len(tail) >= 2 && vendorPfx != "py32" && vendorPfx != "cw32" {
+		// Standard ST/GD/APM/CH/N32/AT32 pin+density suffix after subfamily (e.g. "vet6" -> pin='v', density='e'=512KB)
+		if len(tail) >= 2 && vendorPfx != "py32" && vendorPfx != "cw32" && vendorPfx != "hc32" && vendorPfx != "hk32" {
+			// AT32F403A has a leading 'a' before pin+density (e.g. "argt7" -> 'r','g')
+			if vendorPfx == "at32" && tail[0] == 'a' && len(tail) >= 3 {
+				tail = tail[1:]
+			}
 			switch tail[1] {
 			case '4':
 				flashKB = 16
@@ -427,8 +468,12 @@ func MatchChipFromProbe(family, name string, flashSizeKB uint32) *ChipPreset {
 				}
 			}
 		}
-		// Within STM32 / CW32 a series match alone is not enough (e.g. H723 must not get H743, CW32L010 must not get CW32L012).
-		if !subMatch && (strings.HasPrefix(famLow, "stm32") || strings.HasPrefix(famLow, "cw32")) {
+		// Within STM32 / CW32 / AT32 / N32 / HC32 / MM32 / HK32 a series match alone is not enough
+		// (e.g. H723 must not get H743, AT32F435 must not get AT32F403A, N32G031 must not get N32G455).
+		if !subMatch && (strings.HasPrefix(famLow, "stm32") || strings.HasPrefix(famLow, "cw32") ||
+			strings.HasPrefix(famLow, "at32") || strings.HasPrefix(famLow, "n32") ||
+			strings.HasPrefix(famLow, "hc32") || strings.HasPrefix(famLow, "mm32") ||
+			strings.HasPrefix(famLow, "hk32")) {
 			continue
 		}
 		if flashSizeKB > 0 {

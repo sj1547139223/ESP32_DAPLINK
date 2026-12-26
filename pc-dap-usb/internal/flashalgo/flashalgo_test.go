@@ -749,11 +749,64 @@ func TestSearchCatalogFullPartNumbers(t *testing.T) {
 		{"STM32F103C8T6", "Keil.STM32F1xx_DFP"},
 		{"GD32F103CBT6", "GigaDevice.GD32F10x_DFP"},
 		{"PY32F003F18P6", "Puya.PY32F0xx_DFP"},
+		{"N32G455REL7", "NSING.N32G45x_DFP"},
+		{"N32G031C8", "NSING.N32G031_DFP"},
+		{"HC32F460PETB", "HDSC.HC32F460"},
+		{"HC32L136K8TA", "HDSC.HC32L136"},
+		{"MM32F3277G9P", "MindMotion.MM32F3270_DFP"},
+		{"MM32SPIN05PF", "MindMotion.MM32SPIN0x_DFP"},
 	}
 	for _, tc := range cases {
 		hits := store.SearchCatalog(tc.query, 5)
 		if len(hits) == 0 || hits[0].ID != tc.wantID {
 			t.Errorf("SearchCatalog(%q): got %+v, want top=%s", tc.query, hits, tc.wantID)
+		}
+	}
+}
+
+func TestDomesticMCUCatalogLookupAndHTTPSPacks(t *testing.T) {
+	// 1. Verify EVERY curated pack URL enforces HTTPS!
+	for _, p := range CuratedPackCatalog() {
+		if !strings.HasPrefix(p.PackURL, "https://") {
+			t.Errorf("curated pack %s uses non-HTTPS URL: %s", p.ID, p.PackURL)
+		}
+	}
+	// Verify MindMotion HTTP pack URL upgrades cleanly to HTTPS.
+	if got := normalizeKeilPackURL("http://www.mindmotion.com.cn/Download/MDK_KEIL/MindMotion.MM32F103x8xB_DFP.1.4.8.pack"); !strings.HasPrefix(got, "https://") {
+		t.Errorf("expected MindMotion URL upgraded to HTTPS, got %s", got)
+	}
+
+	// 2. Verify full part-number LookupChip across all 6 newly added domestic families!
+	parts := []struct {
+		query  string
+		wantID string
+		wantOB string
+	}{
+		{"N32G455REL7", "N32G455RE", "n32"},
+		{"N32G430C8L7", "N32G430C8", "n32"},
+		{"N32G031K8", "N32G031C8", "n32"},
+		{"HC32F460PETB", "HC32F460JE", "hc32m4"},
+		{"HC32F4A0SITB", "HC32F4A0PI", "hc32m4"},
+		{"HC32L136K8TA", "HC32L136K8", "hc32m0"},
+		{"HC32L196PCTA", "HC32L196PC", "hc32m0"},
+		{"MM32F3277G9P", "MM32F3277G", "mm32"},
+		{"MM32F103C8T6", "MM32F103CB", "mm32"},
+		{"MM32SPIN05PF", "MM32SPIN05", "mm32"},
+		{"HK32F030MF4P6", "HK32F030MF4P6", "hk32"},
+		{"HK32F030MJ4M6", "HK32F030MF4P6", "hk32"},
+		{"HK32F030C8T6", "HK32F030C8", "hk32"},
+		{"HK32F103C8T6", "HK32F103C8", "hk32"},
+		{"AT32F403ARGT7", "AT32F403ARGT7", "at32"},
+		{"AT32F421C8T7", "AT32F421C8T7", "at32"},
+		{"AT32F423RCT7", "AT32F423RCT7", "at32"},
+		{"AT32F435ZMT7", "AT32F435ZMT7", "at32"},
+		{"AGM32PF100", "AGM32PF100", "agm32"},
+		{"AG32VF407", "AG32VF407", "agm32"},
+	}
+	for _, tc := range parts {
+		got, ok := LookupChip(tc.query)
+		if !ok || got.ID != tc.wantID || got.OBKind != tc.wantOB {
+			t.Errorf("LookupChip(%q): got ok=%v ID=%q OB=%q, want ID=%q OB=%q", tc.query, ok, got.ID, got.OBKind, tc.wantID, tc.wantOB)
 		}
 	}
 }

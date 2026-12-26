@@ -221,25 +221,13 @@ func runCLIFlashTools(ctx context.Context, f cliFlashFlags, logf func(string, ..
 		return err
 	}
 	if chipOv != nil {
-		if chip.OBKind == dap.OBKindNone {
-			chip.OBKind = chipOv.OBKind
-		}
-		if chip.FlashSizeKB == 0 && chipOv.FlashSizeKB > 0 {
-			chip.FlashSizeKB = chipOv.FlashSizeKB
-		}
-		if (chip.Family == "" || chip.Family == "Cortex-M") && chipOv.Family != "" {
-			chip.Family = chipOv.Family
-			chip.Name = chipOv.Name
-			chip.Vendor = chipOv.Vendor
-		}
-		if len(chip.AlgoKeywords) == 0 {
-			chip.AlgoKeywords = chipOv.AlgoKeywords
-		}
+		flasher.MergeChipOverride(&chip, chipOv)
 	}
 	logf("目标芯片: %s | 内核: %s | DPIDR=0x%08X | DEV_ID=0x%03X", chip.Name, chip.CoreName, chip.DPIDR, chip.DevID)
 
+	profDir := flasher.ProtectionProfileDir(store.Dir())
 	if f.ProbeTarget {
-		st, serr := flasher.ReadProtection(ctx, swd, chip)
+		st, serr := flasher.ReadProtectionWithProfiles(ctx, swd, chip, profDir)
 		if serr != nil {
 			logf("读取选项字节状态警告: %v", serr)
 		} else {
@@ -437,7 +425,7 @@ func runCLIFlashTools(ctx context.Context, f cliFlashFlags, logf func(string, ..
 	// Standalone Read/Write protection update (without flashing a firmware file)
 	if hasProtPatch {
 		logf("正在设置目标芯片读/写保护...")
-		st, perr := flasher.ApplyProtection(ctx, swd, chip, protPatch, nil)
+		st, perr := flasher.ApplyProtectionWithProfiles(ctx, swd, chip, protPatch, nil, store, profDir)
 		if perr != nil {
 			return perr
 		}

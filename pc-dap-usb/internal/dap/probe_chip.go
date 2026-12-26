@@ -11,8 +11,8 @@ import (
 type OptionByteKind string
 
 const (
-	OBKindNone    OptionByteKind = "none"    // Use custom *_OPT.FLM if available
-	OBKindSTM32F1 OptionByteKind = "stm32f1" // STM32F0/F1/F3, GD32F10x/F30x, APM32F1, CH32F103, AT32F403A, MM32 (0x1FFFF800 halfwords)
+	OBKindNone    OptionByteKind = "none"    // Use custom *_OPT.FLM or external JSON protection profile if available
+	OBKindSTM32F1 OptionByteKind = "stm32f1" // STM32F0/F1/F3, GD32F10x/F30x, APM32F1, CH32F103 (0x1FFFF800 halfwords)
 	OBKindSTM32F4 OptionByteKind = "stm32f4" // STM32F2/F4/F7, GD32F4xx, APM32F4xx (0x40023C14 FLASH_OPTCR)
 	OBKindSTM32G0 OptionByteKind = "stm32g0" // STM32G0/C0 (0x40022020 FLASH_OPTR + WRP1AR/WRP1BR)
 	OBKindSTM32G4 OptionByteKind = "stm32g4" // STM32G4/L4 (0x40022020 FLASH_OPTR + WRP1AR/WRP1BR)
@@ -23,6 +23,13 @@ const (
 	OBKindPY32F0  OptionByteKind = "py32f0"  // Puya PY32F002A/F003/F030 (0x40022020 OPTR + WRPR)
 	OBKindCW32    OptionByteKind = "cw32"    // WHXY CW32L010/L011/L012/F030 (0x40022000 CR1.SECURITY + PAGELOCK + ISP)
 	OBKindNRF52   OptionByteKind = "nrf52"   // Nordic nRF52 (UICR.APPROTECT + BPROT)
+	OBKindAT32    OptionByteKind = "at32"    // Artery AT32F403A/F407/F413/F415/F421/F423/F425/F435/F437/WB415 (USD FAP/EPP)
+	OBKindN32     OptionByteKind = "n32"     // Nationstech/NSING N32G45x/G43x/L40x/G430/G031 (32-bit word OB writes)
+	OBKindHC32M4  OptionByteKind = "hc32m4"  // HDSC/XHSC HC32F460/F4A0 (CM_EFM @ 0x40010400 FAPRT + FPMTSW/FPMTEW)
+	OBKindHC32M0  OptionByteKind = "hc32m0"  // HDSC/XHSC HC32L13x/L19x/F003/F005/F030/L110 (M0P_FLASH @ 0x40020000 BYPASS + SLOCK)
+	OBKindMM32    OptionByteKind = "mm32"    // MindMotion MM32F103/F031/L0/F3270/F0140/SPIN (0x40022000 + 0x1FFFF800)
+	OBKindHK32    OptionByteKind = "hk32"    // HKMicrochip HK32F030M (per-byte OPTER) / HK32F030 / HK32F103
+	OBKindAGM32   OptionByteKind = "agm32"   // AGM Micro AGM32PF100/PF200 (ARM Cortex-M4F; supports custom profile / *_OPT.FLM)
 )
 
 // TargetChipInfo holds auto-detected MCU identification, memory defaults, and protection driver type.
@@ -146,9 +153,13 @@ func (c *Client) IdentifyTarget(ctx context.Context) (TargetChipInfo, error) {
 		// Puya PY32F0xx (PY32F002A/F003/F030) reports DEV_ID=0x000 with non-zero REV_ID at 0x40015800.
 		classifySTM32(&info, dbgM0)
 	default:
-		// Check WHXY CW32 (OTP ASCII signature at 0x001007E0 for CW32L012/L011/L010/L031/L083/F030, or locked CW32L01x peripheral signature, or legacy 0x40010000) or Nordic nRF52 (0x10000100)
+		// Check WHXY CW32, MindMotion MM32 (0x40007080 / 0x40013400), HDSC HC32L110, or Nordic nRF52 (0x10000100)
 		if c.detectCW32FromOTP(ctx, &info) {
 			// Populated by detectCW32FromOTP
+		} else if c.detectMM32(ctx, &info) {
+			// Populated by detectMM32
+		} else if c.detectHC32(ctx, &info) {
+			// Populated by detectHC32
 		} else if cw, ok := c.readMem32Safe(ctx, 0x40010000); ok && (cw&0xFFFF == 0x0030 || cw&0xFFFF == 0x0031 || cw&0xFFFF == 0x0036) {
 			info.Vendor = "WHXY (武汉芯源)"
 			info.Family = "CW32F0"
@@ -186,8 +197,8 @@ func (c *Client) IdentifyTarget(ctx context.Context) (TargetChipInfo, error) {
 	// Best-effort Flash size reading when not Read-Protected:
 	if info.FlashSizeKB == 0 {
 		switch info.OBKind {
-		case OBKindSTM32F1:
-			if sz, ok := c.readMem16Safe(ctx, 0x1FFFF7E0); ok && sz > 0 && sz <= 2048 {
+		case OBKindSTM32F1, OBKindAT32, OBKindMM32, OBKindHK32:
+			if sz, ok := c.readMem16Safe(ctx, 0x1FFFF7E0); ok && sz > 0 && sz <= 4096 {
 				info.FlashSizeKB = uint32(sz)
 			} else if sz0, ok := c.readMem16Safe(ctx, 0x1FFFF7CC); ok && sz0 > 0 && sz0 <= 512 {
 				info.FlashSizeKB = uint32(sz0)
@@ -333,7 +344,245 @@ func (c *Client) detectCW32FromOTP(ctx context.Context, info *TargetChipInfo) bo
 	return true
 }
 
+// detectMM32 checks MindMotion MM32 dedicated DBGMCU IDCODE registers:
+//   - Cortex-M3 / STAR-MC1 (MM32F3270 / MM32F5270): 0x40007080
+//   - Cortex-M0 (MM32L07x / MM32SPIN05 / MM32SPIN27): 0x40013400
+func (c *Client) detectMM32(ctx context.Context, info *TargetChipInfo) bool {
+	if !strings.Contains(info.CoreName, "M0") {
+		if id, ok := c.readMem32Safe(ctx, 0x40007080); ok && id != 0 && id != 0xFFFFFFFF {
+			switch id {
+			case 0xCC9AA0E7:
+				info.DbgIDCode = id
+				info.DevID = uint16(id & 0xFFF)
+				info.Vendor = "MindMotion (灵动微电子)"
+				info.Family = "MM32F3270"
+				info.Name = "MM32F3270 / F3277"
+				info.FlashBase = 0x08000000
+				info.FlashSizeKB = 512
+				info.RAMBase = 0x20000000
+				info.RAMSize = 128 * 1024
+				info.OBKind = OBKindMM32
+				info.AlgoKeywords = []string{"MM32F3270_512", "MM32F3270_256", "MM32F3270"}
+				return true
+			case 0x4D4D0800:
+				info.DbgIDCode = id
+				info.DevID = uint16(id & 0xFFF)
+				info.Vendor = "MindMotion (灵动微电子)"
+				info.Family = "MM32F5270"
+				info.Name = "MM32F5270"
+				info.FlashBase = 0x08000000
+				info.FlashSizeKB = 256
+				info.RAMBase = 0x20000000
+				info.RAMSize = 32 * 1024
+				info.OBKind = OBKindMM32
+				info.AlgoKeywords = []string{"MM32F5270", "MM32"}
+				return true
+			}
+		}
+		return false
+	}
+
+	if id, ok := c.readMem32Safe(ctx, 0x40013400); ok && id != 0 && id != 0xFFFFFFFF {
+		switch id {
+		case 0xCC568091:
+			info.DbgIDCode = id
+			info.DevID = uint16(id & 0xFFF)
+			info.Vendor = "MindMotion (灵动微电子)"
+			info.Family = "MM32L0"
+			info.Name = "MM32L07x"
+			info.FlashBase = 0x08000000
+			info.FlashSizeKB = 128
+			info.RAMBase = 0x20000000
+			info.RAMSize = 8 * 1024
+			info.OBKind = OBKindMM32
+			info.AlgoKeywords = []string{"MM32L0xx", "MM32L0"}
+			return true
+		case 0xCC4460B1:
+			info.DbgIDCode = id
+			info.DevID = uint16(id & 0xFFF)
+			info.Vendor = "MindMotion (灵动微电子)"
+			info.Family = "MM32SPIN"
+			info.Name = "MM32SPIN05"
+			info.FlashBase = 0x08000000
+			info.FlashSizeKB = 32
+			info.RAMBase = 0x20000000
+			info.RAMSize = 4 * 1024
+			info.OBKind = OBKindMM32
+			info.AlgoKeywords = []string{"MM32SPIN05_32", "MM32SPIN05", "MM32SPIN"}
+			return true
+		case 0xCC56A097:
+			info.DbgIDCode = id
+			info.DevID = uint16(id & 0xFFF)
+			info.Vendor = "MindMotion (灵动微电子)"
+			info.Family = "MM32SPIN"
+			info.Name = "MM32SPIN27"
+			info.FlashBase = 0x08000000
+			info.FlashSizeKB = 128
+			info.RAMBase = 0x20000000
+			info.RAMSize = 12 * 1024
+			info.OBKind = OBKindMM32
+			info.AlgoKeywords = []string{"MM32SPIN27", "MM32SPIN"}
+			return true
+		}
+	}
+	return false
+}
+
+// detectHC32 identifies HDSC/XHSC HC32L110 Cortex-M0+ targets via their factory Flash size word at 0x00100C70
+// and M0P_FLASH controller presence at 0x40020000.
+func (c *Client) detectHC32(ctx context.Context, info *TargetChipInfo) bool {
+	if !strings.Contains(info.CoreName, "M0") {
+		return false
+	}
+	szBytes, ok := c.readMem32Safe(ctx, 0x00100C70)
+	if !ok || (szBytes != 16384 && szBytes != 32768) {
+		return false
+	}
+	// Verify M0P_FLASH->CR @ 0x40020020 is readable and reserved upper bits are clear.
+	if cr, okCR := c.readMem32Safe(ctx, 0x40020020); !okCR || (cr&0xFFFFFC00) != 0 {
+		return false
+	}
+	ramBytes := uint32(2 * 1024)
+	if szBytes == 32768 {
+		ramBytes = 4 * 1024
+	}
+	info.Vendor = "HDSC / XHSC (小华/华大)"
+	info.Family = "HC32L110"
+	info.Name = "HC32L110"
+	info.FlashBase = 0x00000000
+	info.FlashSizeKB = szBytes / 1024
+	info.RAMBase = 0x20000000
+	info.RAMSize = ramBytes
+	info.OBKind = OBKindHC32M0
+	info.AlgoKeywords = []string{"HC32L110", "FlashHC32L110"}
+	return true
+}
+
+func classifyAT32(info *TargetChipInfo, dbg uint32) bool {
+	top12 := dbg >> 20
+	nib16 := (dbg >> 16) & 0xF
+	is700 := top12 == 0x700 && (nib16 == 0x3 || nib16 == 0x4 || nib16 == 0x5 || nib16 == 0x8 || nib16 == 0xA)
+	is500 := top12 == 0x500 && (nib16 == 0x1 || nib16 == 0x2 || nib16 == 0x9)
+	if !is700 && !is500 {
+		return false
+	}
+
+	info.DbgIDCode = dbg
+	info.DevID = uint16(dbg & 0xFFF)
+	info.RevID = uint16((dbg >> 16) & 0xFFFF)
+	info.Vendor = "Artery (雅特力)"
+	info.OBKind = OBKindAT32
+	info.FlashBase = 0x08000000
+
+	seriesPrefix := dbg & 0xFFFFF000
+	switch {
+	case top12 == 0x700 && nib16 == 0x8:
+		info.Family = "AT32F435"
+		info.Name = fmt.Sprintf("AT32F435 / AT32F437 (0x%08X)", dbg)
+		info.RAMSize = 128 * 1024
+		info.AlgoKeywords = []string{"AT32F435", "AT32F437", "AT32F43x"}
+	case top12 == 0x700 && nib16 == 0xA, seriesPrefix == 0x70032000:
+		info.Family = "AT32F423"
+		info.Name = fmt.Sprintf("AT32F423 (0x%08X)", dbg)
+		info.RAMSize = 48 * 1024
+		info.AlgoKeywords = []string{"AT32F423", "AT32F4"}
+	case seriesPrefix == 0x70053000 || seriesPrefix == 0x70042000:
+		info.Family = "AT32F405"
+		info.Name = fmt.Sprintf("AT32F402 / AT32F405 (0x%08X)", dbg)
+		info.RAMSize = 96 * 1024
+		info.AlgoKeywords = []string{"AT32F405", "AT32F402", "AT32F4"}
+	case top12 == 0x700 && nib16 == 0x5:
+		info.Family = "AT32F403A"
+		info.Name = fmt.Sprintf("AT32F403A / AT32F407 (0x%08X)", dbg)
+		info.RAMSize = 96 * 1024
+		info.AlgoKeywords = []string{"AT32F403A", "AT32F407", "AT32F403", "AT32F4"}
+	case dbg == 0x70030250:
+		info.Family = "AT32WB415"
+		info.Name = "AT32WB415 (0x70030250)"
+		info.RAMSize = 32 * 1024
+		info.AlgoKeywords = []string{"AT32WB415", "AT32F415"}
+	case top12 == 0x700 && nib16 == 0x3:
+		info.Family = "AT32F413"
+		info.Name = fmt.Sprintf("AT32F413 / AT32F415 (0x%08X)", dbg)
+		info.RAMSize = 32 * 1024
+		info.AlgoKeywords = []string{"AT32F413", "AT32F415", "AT32F4"}
+	case top12 == 0x500 && (nib16 == 0x1 || nib16 == 0x2):
+		info.Family = "AT32F421"
+		info.Name = fmt.Sprintf("AT32F421 (0x%08X)", dbg)
+		info.RAMSize = 16 * 1024
+		info.AlgoKeywords = []string{"AT32F421", "AT32F4"}
+	case top12 == 0x500 && nib16 == 0x9:
+		info.Family = "AT32F425"
+		info.Name = fmt.Sprintf("AT32F425 (0x%08X)", dbg)
+		info.RAMSize = 20 * 1024
+		info.AlgoKeywords = []string{"AT32F425", "AT32F4"}
+	default:
+		info.Family = "AT32F4"
+		info.Name = fmt.Sprintf("AT32 (0x%08X)", dbg)
+		info.RAMSize = 64 * 1024
+		info.AlgoKeywords = []string{"AT32F4", "AT32"}
+	}
+	return true
+}
+
+// classifyN32 identifies Nationstech / NSING N32 Cortex-M4 chips from DBG->ID at 0xE0042000.
+// Unlike STM32 (where bits [15:12] are always 0), N32 encodes DevNum as ((id&0x00F00000)>>20)|((id&0xFF00)>>4)
+// so bits [15:12] == 0x4 for N32G45x (0x45x), N32G43x (0x43x), N32G430 (0x430), and N32L40x (0x40x).
+func classifyN32(info *TargetChipInfo, dbg uint32) bool {
+	if (dbg & 0xF000) != 0x4000 {
+		return false
+	}
+	hi := (dbg >> 8) & 0xFF
+	if hi != 0x45 && hi != 0x43 && hi != 0x40 {
+		return false
+	}
+	flashBlocks := (dbg >> 16) & 0x0F // 64KB units on N32G45x/G43x/L40x
+	if flashBlocks == 0 || flashBlocks > 8 {
+		return false
+	}
+	devNum := uint16(((dbg & 0x00F00000) >> 20) | ((dbg & 0xFF00) >> 4))
+	sramKB := (((dbg >> 28) & 0x0F) + 1) * 16
+
+	info.DbgIDCode = dbg
+	info.DevID = devNum
+	info.RevID = uint16(dbg & 0xFF)
+	info.Vendor = "Nationstech / NSING (国民技术)"
+	info.OBKind = OBKindN32
+	info.FlashBase = 0x08000000
+	info.FlashSizeKB = flashBlocks * 64
+	info.RAMBase = 0x20000000
+	info.RAMSize = sramKB * 1024
+
+	switch {
+	case hi == 0x45:
+		info.Family = "N32G45x"
+		info.Name = fmt.Sprintf("N32G%03X (N32G45x)", devNum)
+		info.AlgoKeywords = []string{"N32G45x", "N32G45"}
+	case devNum == 0x430:
+		info.Family = "N32G430"
+		info.Name = "N32G430"
+		info.AlgoKeywords = []string{"N32G430"}
+	case hi == 0x43:
+		info.Family = "N32G43x"
+		info.Name = fmt.Sprintf("N32G%03X (N32G43x)", devNum)
+		info.AlgoKeywords = []string{"N32G43x", "N32G43"}
+	default: // hi == 0x40
+		info.Family = "N32L40x"
+		info.Name = fmt.Sprintf("N32L%03X (N32L40x)", devNum)
+		info.AlgoKeywords = []string{"N32L40x", "N32L40"}
+	}
+	return true
+}
+
 func classifySTM32(info *TargetChipInfo, dbg uint32) {
+	// Check Artery AT32 and Nationstech N32 BEFORE STM32 DEV_ID switch so distinct 32-bit DBG ID formats never collide.
+	if classifyAT32(info, dbg) {
+		return
+	}
+	if classifyN32(info, dbg) {
+		return
+	}
+
 	info.DbgIDCode = dbg
 	dev := uint16(dbg & 0xFFF)
 	rev := uint16((dbg >> 16) & 0xFFFF)
@@ -550,13 +799,15 @@ func classifySTM32(info *TargetChipInfo, dbg uint32) {
 		info.RAMBase = 0x20000000
 		info.AlgoKeywords = []string{"STM32H72x-73x", "STM32H730"}
 
+	// --- AGM Micro (ARM Cortex-M4F AGM32PF100 / PF200) ---
+	case 0x601:
+		info.Vendor, info.Family, info.Name, info.RAMSize, info.OBKind = "AGM Micro (遨格芯)", "AGM32PF", "AGM32PF100", 64*1024, OBKindAGM32
+		info.AlgoKeywords = []string{"AGM32PF100", "AGM32"}
+	case 0x602:
+		info.Vendor, info.Family, info.Name, info.RAMSize, info.OBKind = "AGM Micro (遨格芯)", "AGM32PF", "AGM32PF200", 64*1024, OBKindAGM32
+		info.AlgoKeywords = []string{"AGM32PF200", "AGM32"}
+
 	default:
-		// Artery AT32 uses 0x7003xxxx / 0x7005xxxx PIDs
-		if (dbg>>20)&0xFF == 0x70 {
-			info.Vendor, info.Family, info.Name, info.RAMSize, info.OBKind = "Artery (雅特力)", "AT32F4", fmt.Sprintf("AT32 (0x%08X)", dbg), 64*1024, OBKindSTM32F1
-			info.AlgoKeywords = []string{"AT32F4", "AT32"}
-		} else {
-			info.Name = fmt.Sprintf("ARM MCU (DEV_ID=0x%03X)", dev)
-		}
+		info.Name = fmt.Sprintf("ARM MCU (DEV_ID=0x%03X)", dev)
 	}
 }

@@ -490,7 +490,8 @@ func normalizeKeilPackURL(u string) string {
 			return keilBlobPackBase + u[len(prefix):]
 		}
 	}
-	if strings.HasPrefix(low, "http://developer.nordicsemi.com/") {
+	if strings.HasPrefix(low, "http://developer.nordicsemi.com/") ||
+		strings.HasPrefix(low, "http://www.mindmotion.com.cn/download/mdk_keil/") {
 		return "https://" + u[len("http://"):]
 	}
 	return u
@@ -539,6 +540,22 @@ func CuratedPackCatalog() []PackCatalogEntry {
 		{ID: "GigaDevice.GD32F30x_DFP", Vendor: "GigaDevice", Name: "GD32F30x_DFP", Version: "2.2.1", Series: "GD32F30x", Description: "兆易创新 GD32F303 / F305 / F307 高速 M4 烧录算法", PackURL: "https://gd32mcu.com/data/documents/pack/GigaDevice.GD32F30x_DFP.2.2.1.pack", Keywords: []string{"gd32", "gd32f3", "gd32f303"}, Curated: true},
 		{ID: "Geehy.APM32F1xx_DFP", Vendor: "Geehy", Name: "APM32F1xx_DFP", Version: "1.2.2", Series: "APM32F1", Description: "极海 APM32F103 系列 Flash 与 OB 烧录算法", PackURL: "https://global.geehy.com/uploads/tool/Geehy.APM32F1xx_DFP.1.2.2.pack", Keywords: []string{"apm32", "apm32f1", "apm32f103"}, Curated: true},
 		{ID: "Puya.PY32F0xx_DFP", Vendor: "Puya", Name: "PY32F0xx_DFP", Version: "1.2.8", Series: "PY32F0", Description: "普冉 PY32F002A / PY32F002B / PY32F003 / PY32F030 烧录与选项字节算法", PackURL: "https://www.puyasemi.com/uploadfiles/Puya.PY32F0xx_DFP.1.2.8.pack", Keywords: []string{"py32", "py32f0", "py32f002", "py32f030"}, Curated: true},
+		{ID: "NSING.N32G45x_DFP", Vendor: "NSING", Name: "N32G45x_DFP", Version: "1.0.7", Series: "N32G45x", Description: "国民技术 N32G455 / N32G457 / N32G452 Cortex-M4 烧录算法", PackURL: "https://www.nsing.com.sg/public/uploads/armpacks/NSING.N32G45x_DFP.1.0.7.pack", Keywords: []string{"n32", "n32g45", "n32g455", "n32g457", "n32g452", "nationstech", "nsing"}, Curated: true},
+		{ID: "NSING.N32G43x_DFP", Vendor: "NSING", Name: "N32G43x_DFP", Version: "0.9.7", Series: "N32G43x", Description: "国民技术 N32G435 / N32G432 Cortex-M4 烧录算法", PackURL: "https://www.nsing.com.sg/public/uploads/armpacks/NSING.N32G43x_DFP.0.9.7.pack", Keywords: []string{"n32", "n32g43", "n32g435", "n32g432", "nationstech", "nsing"}, Curated: true},
+		{ID: "NSING.N32G430_DFP", Vendor: "NSING", Name: "N32G430_DFP", Version: "1.1.1", Series: "N32G430", Description: "国民技术 N32G430C8 / K8 Cortex-M4 烧录算法", PackURL: "https://www.nsing.com.sg/public/uploads/armpacks/NSING.N32G430_DFP.1.1.1.pack", Keywords: []string{"n32", "n32g430", "nationstech", "nsing"}, Curated: true},
+		{ID: "NSING.N32L40x_DFP", Vendor: "NSING", Name: "N32L40x_DFP", Version: "1.0.2", Series: "N32L40x", Description: "国民技术 N32L406 / N32L403 低功耗 Cortex-M4 烧录算法", PackURL: "https://www.nsing.com.sg/public/uploads/armpacks/NSING.N32L40x_DFP.1.0.2.pack", Keywords: []string{"n32", "n32l40", "n32l406", "n32l403", "nationstech", "nsing"}, Curated: true},
+		{ID: "NSING.N32G031_DFP", Vendor: "NSING", Name: "N32G031_DFP", Version: "1.0.5", Series: "N32G031", Description: "国民技术 N32G031 / N32G003 Cortex-M0 烧录算法", PackURL: "https://www.nsing.com.sg/public/uploads/armpacks/NSING.N32G031_DFP.1.0.5.pack", Keywords: []string{"n32", "n32g031", "n32g030", "n32g003", "nationstech", "nsing"}, Curated: true},
+		{ID: "HDSC.HC32F460", Vendor: "HDSC", Name: "HC32F460", Version: "1.0.11", Series: "HC32F460", Description: "小华/华大 HC32F460 Cortex-M4 Flash (256K/512K) 与 OTP 烧录算法", PackURL: "https://raw.githubusercontent.com/hdscmcu/pack/master/HDSC.HC32F460.1.0.11.pack", Keywords: []string{"hc32", "hc32f460", "hdsc", "xhsc"}, Curated: true},
+		{ID: "HDSC.HC32F4A0", Vendor: "HDSC", Name: "HC32F4A0", Version: "1.0.8", Series: "HC32F4A0", Description: "小华/华大 HC32F4A0 高性能 Cortex-M4 (512K/1M/2M) 烧录算法", PackURL: "https://raw.githubusercontent.com/hdscmcu/pack/master/HDSC.HC32F4A0.1.0.8.pack", Keywords: []string{"hc32", "hc32f4a0", "hdsc", "xhsc"}, Curated: true},
+		{ID: "HDSC.HC32L136", Vendor: "HDSC", Name: "HC32L136", Version: "1.0.1", Series: "HC32L136", Description: "小华/华大 HC32L136 / HC32L130 超低功耗 Cortex-M0+ 烧录算法", PackURL: "https://raw.githubusercontent.com/hdscmcu/pack/master/HDSC.HC32L136.1.0.1.pack", Keywords: []string{"hc32", "hc32l136", "hc32l130", "hdsc", "xhsc"}, Curated: true},
+		{ID: "HDSC.HC32L19X", Vendor: "HDSC", Name: "HC32L19X", Version: "1.0.1", Series: "HC32L19X", Description: "小华/华大 HC32L196 / HC32L190 (256KB) Cortex-M0+ 烧录算法", PackURL: "https://raw.githubusercontent.com/hdscmcu/pack/master/HDSC.HC32L19X.1.0.1.pack", Keywords: []string{"hc32", "hc32l196", "hc32l190", "hc32l19x", "hdsc", "xhsc"}, Curated: true},
+		{ID: "HDSC.HC32F030", Vendor: "HDSC", Name: "HC32F030", Version: "1.0.1", Series: "HC32F030", Description: "小华/华大 HC32F030 (64KB) Cortex-M0+ 烧录算法", PackURL: "https://raw.githubusercontent.com/hdscmcu/pack/master/HDSC.HC32F030.1.0.1.pack", Keywords: []string{"hc32", "hc32f030", "hdsc", "xhsc"}, Curated: true},
+		{ID: "HDSC.HC32F005", Vendor: "HDSC", Name: "HC32F005", Version: "1.0.1", Series: "HC32F005", Description: "小华/华大 HC32F005 / HC32F003 (32KB) Cortex-M0+ 烧录算法", PackURL: "https://raw.githubusercontent.com/hdscmcu/pack/master/HDSC.HC32F005.1.0.1.pack", Keywords: []string{"hc32", "hc32f005", "hc32f003", "hdsc", "xhsc"}, Curated: true},
+		{ID: "MindMotion.MM32F103x8xB_DFP", Vendor: "MindMotion", Name: "MM32F103x8xB_DFP", Version: "1.4.8", Series: "MM32F103", Description: "灵动微电子 MM32F103C8 / CB (64K/128K) 烧录算法", PackURL: "https://www.mindmotion.com.cn/Download/MDK_KEIL/MindMotion.MM32F103x8xB_DFP.1.4.8.pack", Keywords: []string{"mm32", "mm32f103", "mindmotion"}, Curated: true},
+		{ID: "MindMotion.MM32F031_DFP", Vendor: "MindMotion", Name: "MM32F031_DFP", Version: "1.4.3", Series: "MM32F031", Description: "灵动微电子 MM32F031 (16K/32K/64K/128K) 烧录算法", PackURL: "https://www.mindmotion.com.cn/Download/MDK_KEIL/MindMotion.MM32F031_DFP.1.4.3.pack", Keywords: []string{"mm32", "mm32f031", "mindmotion"}, Curated: true},
+		{ID: "MindMotion.MM32F3270_DFP", Vendor: "MindMotion", Name: "MM32F3270_DFP", Version: "1.0.5", Series: "MM32F3270", Description: "灵动微电子 MM32F3270 / F3277 (256K/512K) 烧录算法", PackURL: "https://www.mindmotion.com.cn/Download/MDK_KEIL/MindMotion.MM32F3270_DFP.1.0.5.pack", Keywords: []string{"mm32", "mm32f3270", "mm32f3277", "mindmotion"}, Curated: true},
+		{ID: "MindMotion.MM32F0140_DFP", Vendor: "MindMotion", Name: "MM32F0140_DFP", Version: "0.0.6", Series: "MM32F0140", Description: "灵动微电子 MM32F0140 / F0144 (32K/64K) 烧录算法", PackURL: "https://www.mindmotion.com.cn/Download/MDK_KEIL/MindMotion.MM32F0140_DFP.0.0.6.pack", Keywords: []string{"mm32", "mm32f0140", "mm32f0144", "mindmotion"}, Curated: true},
+		{ID: "MindMotion.MM32SPIN0x_DFP", Vendor: "MindMotion", Name: "MM32SPIN0x_DFP", Version: "1.0.8", Series: "MM32SPIN", Description: "灵动微电子 MM32SPIN05 / SPIN06 / SPIN07 电机系列烧录算法", PackURL: "https://www.mindmotion.com.cn/Download/MDK_KEIL/MindMotion.MM32SPIN0x_DFP.1.0.8.pack", Keywords: []string{"mm32", "mm32spin", "mm32spin05", "mm32spin06", "mindmotion"}, Curated: true},
 		{ID: "NordicSemiconductor.nRF_DeviceFamilyPack", Vendor: "NordicSemiconductor", Name: "nRF_DeviceFamilyPack", Version: "8.44.1", Series: "nRF51/nRF52", Description: "Nordic nRF51822 / nRF52810 / nRF52832 / nRF52840 Flash 与 UICR 烧录算法", PackURL: "https://developer.nordicsemi.com/nRF5_SDK/pieces/nRF_DeviceFamilyPack/NordicSemiconductor.nRF_DeviceFamilyPack.8.44.1.pack", Keywords: []string{"nrf52", "nrf51", "nrf52832", "nrf52840"}, Curated: true},
 		{ID: "Keil.LPC1700_DFP", Vendor: "NXP", Name: "LPC1700_DFP", Version: "2.7.2", Series: "LPC1700", Description: "NXP LPC175x / LPC1768 / LPC1769 IAP Flash 烧录算法", PackURL: keilBlobPackBase + "Keil.LPC1700_DFP.2.7.2.pack", Keywords: []string{"lpc1768", "lpc1700", "nxp"}, Curated: true},
 	}
@@ -578,18 +595,20 @@ func (s *AlgoStore) SearchCatalog(query string, limit int) []PackCatalogEntry {
 		return all
 	}
 
-	// Expand full chip part numbers (e.g. "stm32h723zgt6" -> ["stm32h723zgt6", "stm32h723", "stm32h7"])
-	// so users can search by exact part number printed on the chip.
+	// Expand full chip part numbers (e.g. "stm32h723zgt6" -> ["stm32h723zgt6", "stm32h723", "stm32h7"],
+	// "mm32spin05pf" -> ["mm32spin05pf", "mm32spin05"]) so users can search by exact part number printed on the chip.
 	tokenVariants := make([][]string, len(tokens))
 	for i, tok := range tokens {
 		vars := []string{tok}
-		if pfx, sub, _ := parseChipSubfamilyAndKB(tok); pfx != "" && len(sub) >= len(pfx)+2 {
+		if pfx, sub, _ := parseChipSubfamilyAndKB(tok); sub != "" {
 			if sub != tok {
 				vars = append(vars, sub)
 			}
-			series := sub[:len(pfx)+2] // e.g. "stm32h7", "gd32f1", "cw32l0"
-			if series != sub {
-				vars = append(vars, series)
+			if pfx != "" && len(sub) >= len(pfx)+2 {
+				series := sub[:len(pfx)+2] // e.g. "stm32h7", "gd32f1", "cw32l0"
+				if series != sub {
+					vars = append(vars, series)
+				}
 			}
 		}
 		tokenVariants[i] = vars
@@ -712,7 +731,7 @@ func (s *AlgoStore) RefreshPidxIndex(ctx context.Context) (int, error) {
 		if strings.HasSuffix(lowName, "_bsp") || strings.Contains(lowName, "-bsp") || strings.Contains(lowName, "_tfm") || strings.Contains(lowName, "middleware") {
 			continue
 		}
-		if !strings.Contains(lowName, "dfp") && !strings.Contains(lowName, "pack") && !strings.Contains(lowName, "stm32") && !strings.Contains(lowName, "nrf") && !strings.Contains(lowName, "gd32") && !strings.Contains(lowName, "hc32") {
+		if !strings.Contains(lowName, "dfp") && !strings.Contains(lowName, "pack") && !strings.Contains(lowName, "stm32") && !strings.Contains(lowName, "nrf") && !strings.Contains(lowName, "gd32") && !strings.Contains(lowName, "hc32") && !strings.Contains(lowName, "n32") && !strings.Contains(lowName, "mm32") && !strings.Contains(lowName, "at32") && !strings.Contains(lowName, "hk32") {
 			continue
 		}
 		baseURL := t.URL

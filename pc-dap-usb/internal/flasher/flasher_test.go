@@ -381,7 +381,11 @@ func (s *simSTM32Target) execOne(cmd []byte) ([]byte, int) {
 				} else if ap && addr == dap.APTAR {
 					s.tar = val
 				} else if ap && addr == dap.APDRW {
-					s.onWrite32(s.tar&^uint32(3), val)
+					if (s.csw & 0x07) == dap.CSWSize16 {
+						s.onWrite32(s.tar&^uint32(1), val)
+					} else {
+						s.onWrite32(s.tar&^uint32(3), val)
+					}
 					s.advanceTAR()
 				}
 				completed++

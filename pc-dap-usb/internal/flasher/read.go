@@ -126,11 +126,33 @@ func ReadTargetFlash(ctx context.Context, swd *dap.Client, opts ReadOptions) (*R
 }
 
 func mergeChipOverride(dst *dap.TargetChipInfo, ov *dap.TargetChipInfo) {
+	MergeChipOverride(dst, ov)
+}
+
+// MergeChipOverride merges an explicitly chosen ChipPreset override into an auto-probed TargetChipInfo.
+// It fills missing fields on generic targets and also lets domestic STM32-pin-compatible presets
+// (e.g. HK32F030M, HK32F030, MM32F103, N32G45x, AT32) override a generic STM32F0/F1 probe when chosen explicitly.
+func MergeChipOverride(dst *dap.TargetChipInfo, ov *dap.TargetChipInfo) {
 	if dst == nil || ov == nil {
 		return
 	}
+	isCompatibleCloneOverride := ov.Vendor != "" && ov.Vendor != "STMicroelectronics" &&
+		ov.OBKind != dap.OBKindNone &&
+		(dst.OBKind == dap.OBKindNone || dst.OBKind == dap.OBKindSTM32F1)
+
 	if dst.OBKind == dap.OBKindNone && ov.OBKind != dap.OBKindNone {
 		dst.OBKind = ov.OBKind
+	} else if isCompatibleCloneOverride {
+		dst.OBKind = ov.OBKind
+		if ov.Family != "" {
+			dst.Family = ov.Family
+		}
+		if ov.Name != "" {
+			dst.Name = ov.Name
+		}
+		if ov.Vendor != "" {
+			dst.Vendor = ov.Vendor
+		}
 	}
 	if dst.Family == "Cortex-M" || dst.Family == "" {
 		if ov.Family != "" {
@@ -147,7 +169,7 @@ func mergeChipOverride(dst *dap.TargetChipInfo, ov *dap.TargetChipInfo) {
 		dst.FlashSizeKB = ov.FlashSizeKB
 	}
 	if ov.Family != "" && dst.Family == ov.Family {
-		// Honor explicit FlashBase = 0x00000000 for CW32 / nRF52 / LPC presets!
+		// Honor explicit FlashBase = 0x00000000 for CW32 / HC32 / nRF52 / LPC presets!
 		dst.FlashBase = ov.FlashBase
 	}
 	if ov.RAMBase != 0 && dst.RAMBase == 0x20000000 {

@@ -81,17 +81,19 @@ func (f *FlashService) BootstrapSnapshot() map[string]any {
 	loaded := f.loadedImage
 	read := f.readImage
 	f.mu.Unlock()
+	profs, _ := flasher.LoadProtectionProfiles(flasher.ProtectionProfileDir(f.algoStore.Dir()))
 	return map[string]any{
-		"usbProbes":   probes,
-		"chips":       flashalgo.CuratedChipCatalog(),
-		"algos":       f.algoStore.List(),
-		"catalog":     f.algoStore.SearchCatalog("", 50),
-		"algoDir":     f.algoStore.Dir(),
-		"busy":        busy,
-		"hasLoaded":   loaded != nil,
-		"hasRead":     read != nil,
-		"loadedImage": summarizeFirmwareImage(loaded),
-		"readImage":   summarizeFirmwareImage(read),
+		"usbProbes":          probes,
+		"chips":              flashalgo.CuratedChipCatalog(),
+		"algos":              f.algoStore.List(),
+		"catalog":            f.algoStore.SearchCatalog("", 50),
+		"algoDir":            f.algoStore.Dir(),
+		"protectionProfiles": profs,
+		"busy":               busy,
+		"hasLoaded":          loaded != nil,
+		"hasRead":            read != nil,
+		"loadedImage":        summarizeFirmwareImage(loaded),
+		"readImage":          summarizeFirmwareImage(read),
 	}
 }
 
@@ -821,7 +823,7 @@ func registerFlashRoutes(mux *http.ServeMux, requireAPI func(http.HandlerFunc) h
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		prot, perr := flasher.ReadProtection(ctx, swd, chip)
+		prot, perr := flasher.ReadProtectionWithProfiles(ctx, swd, chip, flasher.ProtectionProfileDir(svc.algoStore.Dir()))
 		if perr != nil {
 			prot = &flasher.ProtectionStatus{
 				Supported: false,
@@ -936,20 +938,11 @@ func registerFlashRoutes(mux *http.ServeMux, requireAPI func(http.HandlerFunc) h
 			return
 		}
 		if ov := chipPresetToTargetOverride(req.ChipID); ov != nil {
-			if chip.OBKind == dap.OBKindNone {
-				chip.OBKind = ov.OBKind
-			}
-			if chip.FlashSizeKB == 0 && ov.FlashSizeKB > 0 {
-				chip.FlashSizeKB = ov.FlashSizeKB
-			}
-			if (chip.Family == "" || chip.Family == "Cortex-M") && ov.Family != "" {
-				chip.Family = ov.Family
-				chip.Name = ov.Name
-			}
+			flasher.MergeChipOverride(&chip, ov)
 		}
 
 		svc.logf("warn", "[Protect] 正在向 %s 写入选项字节 (RDP=%s, WRP=%s)...", chip.Name, patch.RDP, patch.WRP)
-		st, err := flasher.ApplyProtection(ctx, swd, chip, patch, patch.OptionFLM)
+		st, err := flasher.ApplyProtectionWithProfiles(ctx, swd, chip, patch, patch.OptionFLM, svc.algoStore, flasher.ProtectionProfileDir(svc.algoStore.Dir()))
 		if err != nil {
 			svc.logf("err", "[Protect] 设置读/写保护失败: %v", err)
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -1470,6 +1463,45 @@ func registerFlashRoutes(mux *http.ServeMux, requireAPI func(http.HandlerFunc) h
 		}
 		svc.logf("ok", "[Algo] 已同步算法 %s 到探针 U 盘 %s（可供离线拖拽 HEX 烧录使用）", ca.FileName, dst)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": dst})
+	}))
+
+	// 8. Custom Declarative JSON Protection Profiles (<algoDir>/protections/*.json)
+	mux.HandleFunc("/api/protections/profiles", requireAPI(func(w http.ResponseWriter, r *http.Request) {
+		profDir := flasher.ProtectionProfileDir(svc.algoStore.Dir())
+		switch r.Method {
+		case http.MethodGet:
+			list, err := flasher.LoadProtectionProfiles(profDir)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "dir": profDir, "profiles": list})
+		case http.MethodPost:
+			defer r.Body.Close()
+			raw, err := io.ReadAll(io.LimitReader(r.Body, 512<<10))
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "读取保护配置失败: "+err.Error())
+				return
+			}
+			saved, err := flasher.SaveProtectionProfile(profDir, raw)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			list, _ := flasher.LoadProtectionProfiles(profDir)
+			svc.logf("ok", "[Protect] 已保存自定义保护配置 %s (%s)", saved.Name, saved.Mode)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "profile": saved, "profiles": list})
+		case http.MethodDelete:
+			id := strings.TrimSpace(r.URL.Query().Get("id"))
+			if err := flasher.DeleteProtectionProfile(profDir, id); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			list, _ := flasher.LoadProtectionProfiles(profDir)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "profiles": list})
+		default:
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
 	}))
 }
 

@@ -98,9 +98,9 @@ func ExecuteFlash(ctx context.Context, swd *dap.Client, opts FlashOptions) (*Fla
 	// Optional pre-flash protection check & auto-unlock
 	if chip.OBKind != dap.OBKindNone {
 		if st, serr := ReadProtection(ctx, swd, chip); serr == nil && st.Supported {
-			// CW32 PAGELOCK resets to 0x0000 (all locked) on every MCU reset and is unlocked on the fly by FLM algorithms;
+			// CW32 PAGELOCK and HC32 M0+ SLOCK reset to 0x0000 (all locked) on every MCU reset and are unlocked on the fly by FLM algorithms;
 			// only treat non-volatile write protection (or active read protection) as a pre-flash blocker.
-			wrpBlocksFlash := st.WRPActive && chip.OBKind != dap.OBKindCW32
+			wrpBlocksFlash := st.WRPActive && chip.OBKind != dap.OBKindCW32 && chip.OBKind != dap.OBKindHC32M0
 			if st.RDPActive || wrpBlocksFlash {
 				if !opts.AutoUnlockBefore {
 					return nil, fmt.Errorf("目标芯片当前处于保护状态 (%s; %s)，请勾选「烧录前自动解除保护」或先在保护设置中解锁", st.RDPText, st.WRPText)
